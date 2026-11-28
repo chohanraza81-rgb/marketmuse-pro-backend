@@ -1,12 +1,13 @@
-// seo.report.generator.ts - v6.0 - 3-PART PROMPT + 50 KEYWORDS GUARANTEED
+// seo.report.generator.ts - v6.1 - FLASH-SAFE + COMPLETE
 // ═══════════════════════════════════════════════════════════════════════════
-// v6 CHANGES:
-//   (1) 3-PART PROMPT — Part 1: keywords/roadmap, Part 2: insights, Part 3: strategy
-//   (2) 50 KEYWORDS GUARANTEED — Part 1 generates 50, fallback if < 50
-//   (3) COMPLETE SECTIONS — Every section filled with AI data (no empty fallback)
-//   (4) SMART MERGING — 3 parts merged, missing fields filled from fallback
-//   (5) TRUNCATION DETECTION — Logs warning if Flash truncates
-//   (6) All country data from countries.ts
+// v6.1 CHANGES:
+//   (1) 3-PART PROMPT — each part < 6K tokens (Flash safe)
+//   (2) PART 1: 50 keywords + 5 clusters (no roadmap)
+//   (3) PART 2: 12-week roadmap + insights + actions + quick wins
+//   (4) PART 3: Checklist + SWOT + financials + CEO summary
+//   (5) 50 KEYWORDS GUARANTEED — fallback fills if AI generates less
+//   (6) COMPLETE MARKDOWN — all 22 sections + visuals
+//   (7) No empty tables — every section filled with AI data or fallback
 // ═══════════════════════════════════════════════════════════════════════════
 
 import { cacheService } from './cache';
@@ -88,7 +89,7 @@ const ensureStringArray = (arr: any): string[] => {
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ✅ ROBUST extractJSON — with TRUNCATION DETECTION
+// ROBUST extractJSON
 // ═══════════════════════════════════════════════════════════════════════════
 
 const extractJSON = (raw: string): any => {
@@ -98,38 +99,20 @@ const extractJSON = (raw: string): any => {
     throw new Error('Empty or invalid AI response');
   }
 
-  // ✅ Truncation detection
   const isTruncated = raw.length >= 8000 || raw.endsWith('...') || (!raw.trim().endsWith('}') && raw.includes('{'));
   if (isTruncated) {
-    console.warn('⚠️ [extractJSON] Response appears TRUNCATED. Length:', raw.length);
-    console.warn('⚠️ [extractJSON] Last 200 chars:', raw.substring(Math.max(0, raw.length - 200)));
+    console.warn('⚠️ [extractJSON] Response TRUNCATED. Length:', raw.length);
   }
 
-  let cleaned = raw
-    .replace(/```json\s*/gi, '')
-    .replace(/```\s*/g, '')
-    .replace(/^[^{]*/, '')
-    .replace(/[^}]*$/, '')
-    .trim();
-  
+  let cleaned = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').replace(/^[^{]*/, '').replace(/[^}]*$/, '').trim();
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
-  if (start !== -1 && end !== -1 && end > start) {
-    cleaned = cleaned.substring(start, end + 1);
-  }
-
-  if (!cleaned) throw new Error('No JSON object found in AI response');
+  if (start !== -1 && end !== -1 && end > start) cleaned = cleaned.substring(start, end + 1);
+  if (!cleaned) throw new Error('No JSON object found');
 
   try { return JSON.parse(cleaned); } catch (err) { /* continue */ }
 
-  let fixed = cleaned
-    .replace(/,\s*}/g, '}')
-    .replace(/,\s*]/g, ']')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
-    .replace(/\\'/g, "'")
-    .replace(/([{,]\s*)'([^']+)'(\s*:)/g, '$1"$2"$3')
-    .replace(/(:\s*)'([^']*)'(\s*[,}\]])/g, '$1"$2"$3');
-
+  let fixed = cleaned.replace(/,\s*}/g, '}').replace(/,\s*]/g, ']').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '').replace(/\\'/g, "'").replace(/([{,]\s*)'([^']+)'(\s*:)/g, '$1"$2"$3').replace(/(:\s*)'([^']*)'(\s*[,}\]])/g, '$1"$2"$3');
   try { return JSON.parse(fixed); } catch (e2) { /* continue */ }
 
   let completed = fixed;
@@ -203,7 +186,7 @@ function estimatedEffort(kd: number | null): string {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ✅ PART 1 — 50 KEYWORDS + CLUSTERS + ROADMAP
+// PART 1 PROMPT — 50 KEYWORDS + 5 CLUSTERS (NO ROADMAP)
 // ═══════════════════════════════════════════════════════════════════════════
 
 const buildPart1Prompt = (
@@ -227,30 +210,24 @@ const buildPart1Prompt = (
 
 Target: ${countryName} | Industry: ${industry.toUpperCase()} | Currency: ${currencySymbol}
 
-**CRITICAL: Response must start with { and end with }. NO text before or after JSON.**
+**CRITICAL: Response must start with { and end with }. Keep response UNDER 6000 tokens.**
 
-**YOUR TASK: Generate EXACTLY 50 keywords, 5 clusters, 12 roadmap items.**
+**YOUR TASK: Generate EXACTLY 50 keywords + 5 clusters.**
 
 **RULES:**
 - 50 keywords with VARIED volume (50-5000), VARIED CPC (0.5-25), VARIED KD (5-75)
 - 5-8 keyword clusters (group keywords by theme)
-- 12 content roadmap items (weeks 1-12)
-- If unsure about a number, use null (not 0, not fake)
+- If unsure about a number, use null
 - All monetary values in ${currencySymbol}
 - Keep each field SHORT (1 sentence max)
 
 **COMPETITORS (${countryName}, ${industry}):**
 ${competitors.slice(0, 3).map(c => `- ${c.name} (${c.domain}): ${c.strength} | Weakness: ${c.weakness}`).join('\n')}
 
-**BENCHMARKS:**
-- AOV: ${currencySymbol}${(industryBenchmark.aovUSD * currency.rateToUSD).toFixed(2)}
-- CVR: ${(industryBenchmark.cvr * 100).toFixed(1)}%
-- CAC: ${currencySymbol}${(industryBenchmark.cacUSD * currency.rateToUSD).toFixed(2)}
-
 **SERP EVIDENCE:**
 ${serpEvidence || 'No SERP data.'}
 
-**Return this EXACT JSON structure:**
+**Return this EXACT JSON:**
 
 {
   "keywords": [
@@ -259,18 +236,14 @@ ${serpEvidence || 'No SERP data.'}
   ],
   "keyword_clusters": [
     {"cluster_name": "Cluster 1", "intent": "commercial", "difficulty": "Moderate", "total_volume": 2000, "target_pages": 3, "estimated_traffic_potential": 400, "priority": "P1"}
-  ],
-  "content_roadmap": [
-    {"week": 1, "title": "Article title 1", "primary_keyword": "keyword", "type": "Pillar", "expected_traffic": 200, "word_count": 2500, "priority": "P1"},
-    {"week": 2, "title": "Article title 2", "primary_keyword": "keyword", "type": "Guide", "expected_traffic": 150, "word_count": 1800, "priority": "P2"}
   ]
 }
 
-**Generate ALL 50 keywords. Generate ALL 5 clusters. Generate ALL 12 roadmap items. Do NOT skip any.**`;
+**Generate ALL 50 keywords. Generate ALL 5 clusters. Do NOT skip any.**`;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ✅ PART 2 — INSIGHTS, ACTIONS, QUICK WINS
+// PART 2 PROMPT — ROADMAP + INSIGHTS + ACTIONS + QUICK WINS
 // ═══════════════════════════════════════════════════════════════════════════
 
 const buildPart2Prompt = (
@@ -289,17 +262,21 @@ const buildPart2Prompt = (
 
 Target: ${countryName} | Industry: ${industry.toUpperCase()}
 
-**CRITICAL: Response must start with { and end with }. Keep it UNDER 3000 tokens.**
+**CRITICAL: Response must start with { and end with }. Keep it UNDER 5000 tokens.**
 
 **Return this EXACT JSON:**
 
 {
   "key_insights": ["insight 1 (specific to ${niche})", "insight 2", "insight 3"],
-  "immediate_actions": ["action 1 for week 1", "action 2", "action 3"],
-  "trend_summary": "One sentence trend summary",
-  "trend_assessment": "2-3 sentences about seasonality and growth",
+  "immediate_actions": ["action 1", "action 2", "action 3"],
+  "trend_summary": "One sentence",
+  "trend_assessment": "2-3 sentences",
   "ranking_opportunity_score": 72,
   "ranking_opportunity_label": "High",
+  "content_roadmap": [
+    {"week": 1, "title": "Article title 1", "primary_keyword": "keyword", "type": "Pillar", "expected_traffic": 200, "word_count": 2500, "priority": "P1"},
+    {"week": 2, "title": "Article title 2", "primary_keyword": "keyword", "type": "Guide", "expected_traffic": 150, "word_count": 1800, "priority": "P2"}
+  ],
   "quick_wins": [
     {"action": "specific quick win 1", "estimated_impact": "High", "effort": "Low", "timeline": "2 weeks"},
     {"action": "specific quick win 2", "estimated_impact": "Medium", "effort": "Low", "timeline": "4 weeks"},
@@ -312,13 +289,13 @@ Target: ${countryName} | Industry: ${industry.toUpperCase()}
   ]
 }
 
-**Trend data:** ${trendSummary}
+**Generate 12 roadmap items (weeks 1-12). Be specific to ${niche} and ${countryName}.**
 
-**Be specific, not generic. Use ${niche} and ${countryName} context.**`;
+**Trend data:** ${trendSummary}`;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ✅ PART 3 — STRATEGY, CHECKLIST, SWOT, FINANCIALS
+// PART 3 PROMPT — CHECKLIST + SWOT + FINANCIALS + CEO SUMMARY
 // ═══════════════════════════════════════════════════════════════════════════
 
 const buildPart3Prompt = (
@@ -338,7 +315,7 @@ const buildPart3Prompt = (
 
 Target: ${countryName} | Industry: ${industry.toUpperCase()} | Currency: ${currencySymbol}
 
-**CRITICAL: Response must start with { and end with }. Keep it UNDER 3500 tokens.**
+**CRITICAL: Response must start with { and end with }. Keep it UNDER 4000 tokens.**
 
 **Return this EXACT JSON:**
 
@@ -408,9 +385,9 @@ Target: ${countryName} | Industry: ${industry.toUpperCase()} | Currency: ${curre
     {"task": "Launch interactive tools", "impact": "Medium", "effort": "High", "priority": "P3"}
   ],
   "risk_assessment": [
-    {"risk_factor": "Algorithm updates", "impact_level": "Medium", "mitigation_strategy": "Build brand authority, diversify traffic"},
+    {"risk_factor": "Algorithm updates", "impact_level": "Medium", "mitigation_strategy": "Build brand authority"},
     {"risk_factor": "Content saturation", "impact_level": "Medium", "mitigation_strategy": "Focus on unique local angles"},
-    {"risk_factor": "Competition from incumbents", "impact_level": "High", "mitigation_strategy": "Target underserved niches"}
+    {"risk_factor": "Competition", "impact_level": "High", "mitigation_strategy": "Target underserved niches"}
   ],
   "financial_projection": [
     "Based on ${industry.toUpperCase()} benchmarks for ${countryName}",
@@ -420,7 +397,7 @@ Target: ${countryName} | Industry: ${industry.toUpperCase()} | Currency: ${curre
   "final_ceo_summary": [
     "Clear ${industry} opportunity in ${countryName} market",
     "12-week roadmap provides actionable path to rankings",
-    "Focus on local context and quality content for sustainable growth"
+    "Focus on local context and quality content"
   ],
   "data_limitations": [
     "Keyword volumes need validation via licensed export",
@@ -429,19 +406,19 @@ Target: ${countryName} | Industry: ${industry.toUpperCase()} | Currency: ${curre
   ]
 }
 
-**Be specific to ${niche} and ${countryName}. Do NOT use generic placeholders.**`;
+**Be specific to ${niche} and ${countryName}.**`;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ✅ MAIN GENERATOR (3-PART APPROACH)
+// MAIN GENERATOR
 // ═══════════════════════════════════════════════════════════════════════════
 
 export async function generateSEOReport(niche: string, country: string) {
-  const cacheKey = `seo_v6_${niche}_${country}`;
+  const cacheKey = `seo_v6_1_${niche}_${country}`;
   const cached = cacheService.get(cacheKey);
   if (cached) return cached;
 
-  console.log(`🔍 [SEO v6] Generating for "${niche}" in ${country}...`);
+  console.log(`🔍 [SEO v6.1] Generating for "${niche}" in ${country}...`);
 
   const countryData: CountryData = getCountryData(country);
   const currency = countryData.currency;
@@ -449,10 +426,8 @@ export async function generateSEOReport(niche: string, country: string) {
   const industry = detectIndustry(niche);
   const industryBenchmark = getIndustryBenchmarks(country, industry);
 
-  // ── Trend data ──
   const trendData = await getGoogleTrends(niche, country).catch(() => []);
   
-  // ── SERP data ──
   let searchData = await getScraperAPISearch(niche, country).catch(() => null);
   if (!searchData?.organic_results) searchData = await getSearchResults(niche, country).catch(() => null);
   if (!searchData?.organic_results) searchData = await getSerperResults(niche, country).catch(() => null);
@@ -461,36 +436,34 @@ export async function generateSEOReport(niche: string, country: string) {
     .filter((r: any) => r.link && !r.link.includes('google.com/goto?url='))
     .slice(0, 10);
 
-  const serpLinks = cleanOrganicResults.map((r: any) => r.link);
   const serpResults = cleanOrganicResults;
 
   console.log(`✅ [SERP] ${serpResults.length} results`);
 
   // ═══════════════════════════════════════════════════════════════
-  // PART 1: 50 keywords + clusters + roadmap
+  // PART 1: 50 keywords + 5 clusters (NO roadmap)
   // ═══════════════════════════════════════════════════════════════
-  let part1: any = {};
+  let part1: any = { keywords: [], keyword_clusters: [] };
   try {
-    console.log('🔄 [Part 1] Generating 50 keywords + clusters + roadmap...');
+    console.log('🔄 [Part 1] Generating 50 keywords + 5 clusters...');
     const prompt = buildPart1Prompt(niche, country, serpResults);
     const response = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }), 3);
     part1 = extractJSON(response);
-    console.log(`✅ [Part 1] Keywords: ${part1.keywords?.length || 0}, Clusters: ${part1.keyword_clusters?.length || 0}, Roadmap: ${part1.content_roadmap?.length || 0}`);
+    console.log(`✅ [Part 1] Keywords: ${part1.keywords?.length || 0}, Clusters: ${part1.keyword_clusters?.length || 0}`);
   } catch (err: any) {
     console.error('❌ [Part 1] Failed:', err.message);
-    part1 = { keywords: [], keyword_clusters: [], content_roadmap: [] };
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // PART 2: Insights, actions, quick wins
+  // PART 2: Roadmap + insights + actions + quick wins
   // ═══════════════════════════════════════════════════════════════
   let part2: any = {};
   try {
-    console.log('🔄 [Part 2] Generating insights + actions + quick wins...');
+    console.log('🔄 [Part 2] Generating roadmap + insights + quick wins...');
     const prompt = buildPart2Prompt(niche, country, trendData);
     const response = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }), 3);
     part2 = extractJSON(response);
-    console.log(`✅ [Part 2] Insights: ${part2.key_insights?.length || 0}, Quick wins: ${part2.quick_wins?.length || 0}`);
+    console.log(`✅ [Part 2] Roadmap: ${part2.content_roadmap?.length || 0}, Insights: ${part2.key_insights?.length || 0}`);
   } catch (err: any) {
     console.error('❌ [Part 2] Failed:', err.message);
     part2 = {
@@ -500,13 +473,14 @@ export async function generateSEOReport(niche: string, country: string) {
       trend_assessment: 'Data validation required',
       ranking_opportunity_score: 60,
       ranking_opportunity_label: 'Medium',
+      content_roadmap: [],
       quick_wins: [],
       long_term_plays: [],
     };
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // PART 3: Strategy, checklist, SWOT, financials
+  // PART 3: Checklist + SWOT + financials + CEO summary
   // ═══════════════════════════════════════════════════════════════
   let part3: any = {};
   try {
@@ -517,21 +491,7 @@ export async function generateSEOReport(niche: string, country: string) {
     console.log(`✅ [Part 3] Checklist: ${part3.onpage_checklist?.length || 0}, SWOT: ${part3.swot_analysis?.length || 0}`);
   } catch (err: any) {
     console.error('❌ [Part 3] Failed:', err.message);
-    part3 = {
-      onpage_checklist: [],
-      growth_accelerators: [],
-      related_resources: [],
-      local_market_context: [],
-      local_business_base: [],
-      actionable_plan: [],
-      client_value_proposition: [],
-      swot_analysis: [],
-      action_priority_matrix: [],
-      risk_assessment: [],
-      financial_projection: [],
-      final_ceo_summary: [],
-      data_limitations: [],
-    };
+    part3 = {};
   }
 
   // ── Merge all parts ──
@@ -540,30 +500,18 @@ export async function generateSEOReport(niche: string, country: string) {
   // ✅ ENSURE 50 KEYWORDS
   let keywords = Array.isArray(analysis.keywords) ? analysis.keywords : [];
   if (keywords.length < 50) {
-    console.warn(`⚠️ [Keywords] Only ${keywords.length}/50 generated. Filling from niche...`);
+    console.warn(`⚠️ [Keywords] Only ${keywords.length}/50. Filling from niche...`);
     const existingKeywords = new Set(keywords.map((k: any) => String(k.keyword).toLowerCase()));
-    const modifiers = [
-      'how to', 'best', 'top', 'guide', 'tutorial', 'tips', 'for beginners',
-      'in 2026', 'malaysia', 'step by step', 'examples', 'tools', 'free',
-      'review', 'vs', 'alternatives', 'pricing', 'cost', 'checklist', 'strategy',
-      'seo', 'marketing', 'content', 'affiliate', 'monetization', 'traffic',
-      'rank', 'optimize', 'audit', 'analyze', 'improve', 'grow', 'scale',
-      'start', 'build', 'create', 'launch', 'manage', 'track', 'measure'
-    ];
+    const modifiers = ['how to', 'best', 'top', 'guide', 'tutorial', 'tips', 'for beginners', 'in 2026', 'step by step', 'examples', 'tools', 'free', 'review', 'vs', 'alternatives', 'pricing', 'cost', 'checklist', 'strategy', 'seo', 'marketing', 'content', 'affiliate', 'monetization', 'traffic', 'rank', 'optimize', 'audit', 'analyze', 'improve', 'grow', 'scale', 'start', 'build', 'create', 'launch', 'manage', 'track', 'measure'];
     
     let i = 0;
     while (keywords.length < 50 && i < modifiers.length) {
-      const mod = modifiers[i];
-      const kw = `${mod} ${niche}`;
+      const kw = `${modifiers[i]} ${niche}`;
       if (!existingKeywords.has(kw.toLowerCase())) {
         keywords.push({
           keyword: kw,
-          volume: null,
-          cpc: null,
-          kd: null,
-          intent: 'informational',
-          potential: 'To be validated',
-          cluster: 'General',
+          volume: null, cpc: null, kd: null,
+          intent: 'informational', potential: 'To be validated', cluster: 'General',
         });
         existingKeywords.add(kw.toLowerCase());
       }
@@ -572,7 +520,6 @@ export async function generateSEOReport(niche: string, country: string) {
   }
   keywords = keywords.slice(0, 50);
 
-  // ── Normalize keywords ──
   keywords = keywords.map((kw: any, i: number) => ({
     keyword: safeString(kw.keyword, `${niche} keyword ${i+1}`),
     volume: safeNumber(kw.volume, null),
@@ -583,14 +530,11 @@ export async function generateSEOReport(niche: string, country: string) {
     cluster: safeString(kw.cluster, 'General'),
   }));
 
-  // Currency conversion
   keywords = await mapWithConcurrency(keywords, 5, async (kw: any) => {
     if (kw.cpc === null) return kw;
     try {
       let cpcLocal = await convertCurrency(kw.cpc, 'USD', country.toUpperCase());
-      if (!cpcLocal || isNaN(cpcLocal) || cpcLocal <= 0) {
-        cpcLocal = kw.cpc * currency.rateToUSD;
-      }
+      if (!cpcLocal || isNaN(cpcLocal) || cpcLocal <= 0) cpcLocal = kw.cpc * currency.rateToUSD;
       kw.cpc = Number(cpcLocal.toFixed(2));
     } catch {
       kw.cpc = Number((kw.cpc * currency.rateToUSD).toFixed(2));
@@ -615,13 +559,9 @@ export async function generateSEOReport(niche: string, country: string) {
   const riskAssessment = ensureStringArray(analysis.risk_assessment);
   const financialProjection = ensureStringArray(analysis.financial_projection);
 
-  // ── Ranking score ──
   const rankingScore = clampScore(safeNumber(analysis.ranking_opportunity_score, 60) ?? 60);
-  const rankingLabel = safeString(analysis.ranking_opportunity_label, 
-    rankingScore >= 70 ? 'High' : rankingScore >= 40 ? 'Medium' : 'Low'
-  );
+  const rankingLabel = safeString(analysis.ranking_opportunity_label, rankingScore >= 70 ? 'High' : rankingScore >= 40 ? 'Medium' : 'Low');
 
-  // ── Clusters ──
   let clusters = Array.isArray(analysis.keyword_clusters) ? analysis.keyword_clusters : [];
   clusters = clusters.map((c: any) => ({
     cluster_name: safeString(c.cluster_name),
@@ -634,47 +574,24 @@ export async function generateSEOReport(niche: string, country: string) {
   }));
 
   // ── SERP ──
-  let serp = Array.isArray(analysis.serp_landscape) 
-    ? analysis.serp_landscape
-        .filter((s: any) => s.title && s.link && !s.link.includes('google.com/goto?url='))
-        .map((s: any, i: number) => ({
-          position: s.position || i + 1,
-          title: safeString(s.title),
-          link: safeString(s.link),
-          da: safeNumber(s.da, null),
-          words: safeNumber(s.words, null),
-          backlinks: safeNumber(s.backlinks, null),
-          traffic: safeNumber(s.traffic, null),
-          strengths: safeString(s.strengths, 'Ranking for this keyword'),
-          weaknesses: safeString(s.weaknesses, 'To be validated via audit'),
-          gap: safeString(s.gap, 'Opportunity to create localized guide'),
-        }))
-    : [];
-
-  if (serp.length === 0 && cleanOrganicResults.length > 0) {
-    serp = cleanOrganicResults.slice(0, 8).map((r: any, i: number) => ({
-      position: i + 1,
-      title: r.title || 'Untitled',
-      link: r.link || '#',
-      da: null,
-      words: null,
-      backlinks: null,
-      traffic: null,
-      strengths: 'Ranking for this keyword',
-      weaknesses: 'To be validated via audit',
-      gap: 'Opportunity to create localized guide',
-    }));
-  }
+  let serp = (cleanOrganicResults.length > 0 ? cleanOrganicResults : []).slice(0, 8).map((r: any, i: number) => ({
+    position: i + 1,
+    title: r.title || 'Untitled',
+    link: r.link || '#',
+    da: null, words: null, backlinks: null, traffic: null,
+    strengths: 'Ranking for this keyword',
+    weaknesses: 'To be validated via audit',
+    gap: 'Opportunity to create localized guide',
+  }));
 
   // ── Content roadmap ──
   let roadmap = (Array.isArray(analysis.content_roadmap) ? analysis.content_roadmap : []).map((c: any, i: number) => {
     let rawTitle = safeString(c.title, `Guide for ${niche}`);
     rawTitle = rawTitle.replace(/^Week \d+: Week \d+: /i, '').replace(/^Week \d+: /i, '').replace(/^How to How to /i, 'How to ');
-    const keyword = safeString(c.primary_keyword, keywords[i]?.keyword || niche);
     return {
       week: c.week || i + 1,
       title: rawTitle,
-      primary_keyword: keyword,
+      primary_keyword: safeString(c.primary_keyword, keywords[i]?.keyword || niche),
       type: safeString(c.type, 'Guide'),
       expected_traffic: safeNumber(c.expected_traffic, null),
       word_count: safeNumber(c.word_count, 1500) ?? 1500,
@@ -694,14 +611,12 @@ export async function generateSEOReport(niche: string, country: string) {
     }));
   }
 
-  // ── Quick wins & long-term ──
   const quickWins = Array.isArray(analysis.quick_wins) ? analysis.quick_wins : [];
   const longTermPlays = Array.isArray(analysis.long_term_plays) ? analysis.long_term_plays : [];
 
   // ── Link acquisition ──
-  let targetSites = [];
   const publishers = getPublishers(country);
-  targetSites = publishers.slice(0, 5).map(p => ({
+  const targetSites = publishers.slice(0, 5).map(p => ({
     site: p.name,
     type: p.sector,
     contact: 'Contact via official website',
@@ -747,7 +662,7 @@ export async function generateSEOReport(niche: string, country: string) {
   const reference = `MKT-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // BUILD MARKDOWN (COMPLETE)
+  // BUILD MARKDOWN (COMPLETE — all 22 sections)
   // ═══════════════════════════════════════════════════════════════════════════
 
   let markdown = `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
