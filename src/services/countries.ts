@@ -1,4 +1,4 @@
-// src/data/countries.ts
+// src/services/countries.ts
 // ═══════════════════════════════════════════════════════════════════════════
 // COUNTRIES DATA — Complete 12-Country Dataset
 // ═══════════════════════════════════════════════════════════════════════════
@@ -299,7 +299,7 @@ export const countriesData: Record<string, CountryData> = {
     regulations: {
       dataPrivacy: {
         law: 'UK GDPR + Data Protection Act 2018',
-        authority: 'Information Commissioner\'s Office (ICO)',
+        authority: "Information Commissioner's Office (ICO)",
         requirements: ['Consent for data collection', 'Right to erasure', 'DPO required for some orgs'],
       },
       tax: {
@@ -1418,25 +1418,16 @@ export const countriesData: Record<string, CountryData> = {
 // HELPER FUNCTIONS
 // ────────────────────────────────────────────────────────────────
 
-/**
- * Get country data by code
- */
 export function getCountryData(code: string): CountryData {
   const data = countriesData[code.toLowerCase()];
   if (!data) throw new Error(`Unsupported country: ${code}`);
   return data;
 }
 
-/**
- * Get publishers for a country
- */
 export function getPublishers(code: string): Publisher[] {
   return getCountryData(code).publishers;
 }
 
-/**
- * Get backlink sources for a country + niche
- */
 export function getBacklinkSources(code: string, niche: string): BacklinkSource[] {
   const country = getCountryData(code);
   const nicheLower = niche.toLowerCase();
@@ -1446,9 +1437,6 @@ export function getBacklinkSources(code: string, niche: string): BacklinkSource[
   return sources?.domains || country.backlinkSources[0]?.domains || [];
 }
 
-/**
- * Get competitors for a country + niche
- */
 export function getCompetitors(code: string, niche: string): Competitor[] {
   const country = getCountryData(code);
   const nicheLower = niche.toLowerCase();
@@ -1458,41 +1446,26 @@ export function getCompetitors(code: string, niche: string): Competitor[] {
   return comps?.brands || country.competitors[0]?.brands || [];
 }
 
-/**
- * Get industry benchmarks for a country + industry
- */
 export function getIndustryBenchmarks(code: string, industry: 'saas' | 'blog' | 'ecommerce'): IndustryBenchmark {
   return getCountryData(code).industries[industry];
 }
 
-/**
- * Detect industry from niche string
- */
 export function detectIndustry(niche: string): 'saas' | 'blog' | 'ecommerce' {
   const n = niche.toLowerCase();
   if (n.includes('saas') || n.includes('software') || n.includes('crm') || n.includes('ai tool') || n.includes('hosting')) return 'saas';
   if (n.includes('blog') || n.includes('content') || n.includes('seo') || n.includes('writing')) return 'blog';
   if (n.includes('ecommerce') || n.includes('shop') || n.includes('product') || n.includes('store')) return 'ecommerce';
-  return 'saas'; // Default
+  return 'saas';
 }
 
-/**
- * Get all supported country codes
- */
 export function getSupportedCountries(): string[] {
   return Object.keys(countriesData);
 }
 
-/**
- * Get country name by code
- */
 export function getCountryName(code: string): string {
   return countriesData[code.toLowerCase()]?.name || code;
 }
 
-/**
- * Get currency info by code
- */
 export function getCurrencyInfo(code: string): { code: string; symbol: string; rateToUSD: number; locale: string } {
   return getCountryData(code).currency;
 }
