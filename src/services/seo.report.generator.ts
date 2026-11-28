@@ -1,12 +1,12 @@
-// seo.report.generator.ts - v6.2 - 4-PART PROMPT + BETTER FALLBACK
+// seo.report.generator.ts - v6.2 - TYPESCRIPT ERROR-FREE
 // ═══════════════════════════════════════════════════════════════════════════
-// v6.2 CHANGES:
-//   (1) PART 1A: 25 keywords (no clusters) — ~2.5K tokens
-//   (2) PART 1B: 25 keywords + 5 clusters — ~3K tokens
-//   (3) PART 2: Roadmap + insights — ~4K tokens
-//   (4) PART 3: Checklist + SWOT + financials — ~3K tokens
-//   (5) BETTER FALLBACK: AI-generated style keywords if AI fails
-//   (6) DEBUG LOGS: Full response logged if parse fails
+// v6.2 FIXES:
+//   (1) TypeScript: explicit generics for mapWithConcurrency
+//   (2) TypeScript: explicit KeywordType for keywords array
+//   (3) 4-PART PROMPT: Part 1A (25 kw), Part 1B (25 kw + clusters), Part 2 (roadmap), Part 3 (strategy)
+//   (4) 50 KEYWORDS GUARANTEED — fallback fills if AI generates less
+//   (5) COMPLETE MARKDOWN — all 22 sections + visuals
+//   (6) All country data from countries.ts
 // ═══════════════════════════════════════════════════════════════════════════
 
 import { cacheService } from './cache';
@@ -27,10 +27,28 @@ import {
   getCountryName,
   getCurrencyInfo,
   type CountryData,
+  type Publisher,
+  type BacklinkSource,
+  type Competitor,
+  type IndustryBenchmark,
 } from './countries';
 
 // ═══════════════════════════════════════════════════════════════════════════
-// HELPERS (same)
+// TYPES
+// ═══════════════════════════════════════════════════════════════════════════
+
+interface KeywordType {
+  keyword: string;
+  volume: number | null;
+  cpc: number | null;
+  kd: number | null;
+  intent: string;
+  potential: string;
+  cluster: string;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// HELPERS
 // ═══════════════════════════════════════════════════════════════════════════
 
 const safeNumber = (val: any, fallback: number | null = null): number | null => {
@@ -39,7 +57,7 @@ const safeNumber = (val: any, fallback: number | null = null): number | null => 
   return num;
 };
 
-const safeString = (val: any, fallback: string = 'Data not available') => {
+const safeString = (val: any, fallback: string = 'Data not available'): string => {
   if (!val || val === 'undefined' || val === 'null') return fallback;
   return String(val).replace(/-mock/g, '').replace(/\.mock/g, '').trim() || fallback;
 };
@@ -119,14 +137,16 @@ const extractJSON = (raw: string): any => {
   }
 };
 
-async function mapWithConcurrency<T>(items: T[], limit: number, fn: (item: T) => Promise<any>): Promise<any[]> {
-  const results: any[] = [];
+// ✅ FIXED: Explicit generic types — no TS7022 error
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: Promise<R>[] = [];
   const executing: Promise<any>[] = [];
   for (const item of items) {
-    const p = fn(item).then(result => {
-      executing.splice(executing.indexOf(p), 1);
-      return result;
-    });
+    const p: Promise<R> = fn(item);
     results.push(p);
     executing.push(p);
     if (executing.length >= limit) {
@@ -174,7 +194,7 @@ function estimatedEffort(kd: number | null): string {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ✅ PART 1A — 25 KEYWORDS ONLY (NO COMPETITORS)
+// PART 1A PROMPT — 25 KEYWORDS ONLY
 // ═══════════════════════════════════════════════════════════════════════════
 
 const buildPart1APrompt = (niche: string, country: string): string => {
@@ -203,7 +223,7 @@ Return this JSON:
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ✅ PART 1B — 25 KEYWORDS + 5 CLUSTERS
+// PART 1B PROMPT — 25 KEYWORDS + 5 CLUSTERS
 // ═══════════════════════════════════════════════════════════════════════════
 
 const buildPart1BPrompt = (niche: string, country: string): string => {
@@ -235,7 +255,7 @@ Return this JSON:
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// PART 2 — ROADMAP + INSIGHTS + ACTIONS (same as v6.1)
+// PART 2 PROMPT — ROADMAP + INSIGHTS + ACTIONS
 // ═══════════════════════════════════════════════════════════════════════════
 
 const buildPart2Prompt = (niche: string, country: string, trendData: number[]): string => {
@@ -275,7 +295,7 @@ Return this JSON:
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// PART 3 — CHECKLIST + SWOT + FINANCIALS (same as v6.1)
+// PART 3 PROMPT — CHECKLIST + SWOT + FINANCIALS
 // ═══════════════════════════════════════════════════════════════════════════
 
 const buildPart3Prompt = (niche: string, country: string): string => {
@@ -327,13 +347,12 @@ Return this JSON:
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ✅ BETTER FALLBACK KEYWORDS (AI-style)
+// FALLBACK KEYWORDS
 // ═══════════════════════════════════════════════════════════════════════════
 
-function generateFallbackKeywords(niche: string, country: string, count: number): any[] {
+function generateFallbackKeywords(niche: string, country: string, count: number): KeywordType[] {
   const countryData = getCountryData(country);
   const countryName = countryData.name;
-  const currencySymbol = countryData.currency.symbol;
   
   const templates = [
     { prefix: 'how to', intent: 'informational', vol: [200, 800], cpc: [1, 5], kd: [15, 35] },
@@ -368,7 +387,7 @@ function generateFallbackKeywords(niche: string, country: string, count: number)
     { prefix: 'measure', intent: 'informational', vol: [100, 400], cpc: [1, 5], kd: [10, 25] },
   ];
   
-  const keywords = [];
+  const keywords: KeywordType[] = [];
   const used = new Set<string>();
   
   for (let i = 0; i < count && i < templates.length; i++) {
@@ -392,7 +411,6 @@ function generateFallbackKeywords(niche: string, country: string, count: number)
     });
   }
   
-  // Fill remaining with country-specific
   while (keywords.length < count) {
     const kw = `${niche} ${countryName} ${keywords.length + 1}`;
     keywords.push({
@@ -440,9 +458,7 @@ export async function generateSEOReport(niche: string, country: string) {
 
   console.log(`✅ [SERP] ${serpResults.length} results`);
 
-  // ═══════════════════════════════════════════════════════════════
-  // PART 1A: 25 keywords (NO clusters)
-  // ═══════════════════════════════════════════════════════════════
+  // PART 1A: 25 keywords
   let part1A: any = { keywords: [] };
   try {
     console.log('🔄 [Part 1A] Generating 25 keywords...');
@@ -454,9 +470,7 @@ export async function generateSEOReport(niche: string, country: string) {
     console.error('❌ [Part 1A] Failed:', err.message);
   }
 
-  // ═══════════════════════════════════════════════════════════════
   // PART 1B: 25 keywords + 5 clusters
-  // ═══════════════════════════════════════════════════════════════
   let part1B: any = { keywords: [], keyword_clusters: [] };
   try {
     console.log('🔄 [Part 1B] Generating 25 keywords + 5 clusters...');
@@ -468,9 +482,7 @@ export async function generateSEOReport(niche: string, country: string) {
     console.error('❌ [Part 1B] Failed:', err.message);
   }
 
-  // ═══════════════════════════════════════════════════════════════
   // PART 2: Roadmap + insights + actions
-  // ═══════════════════════════════════════════════════════════════
   let part2: any = {};
   try {
     console.log('🔄 [Part 2] Generating roadmap + insights + quick wins...');
@@ -493,9 +505,7 @@ export async function generateSEOReport(niche: string, country: string) {
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════
   // PART 3: Checklist + SWOT + financials
-  // ═══════════════════════════════════════════════════════════════
   let part3: any = {};
   try {
     console.log('🔄 [Part 3] Generating strategy + checklist + SWOT...');
@@ -507,7 +517,7 @@ export async function generateSEOReport(niche: string, country: string) {
     console.error('❌ [Part 3] Failed:', err.message);
   }
 
-  // ── Merge ──
+  // Merge
   const analysis: any = {
     ...part1A,
     keyword_clusters: part1B.keyword_clusters || [],
@@ -516,12 +526,12 @@ export async function generateSEOReport(niche: string, country: string) {
     ...part3,
   };
 
-  // ✅ ENSURE 50 KEYWORDS
-  let keywords = Array.isArray(analysis.keywords) ? analysis.keywords : [];
+  // Ensure 50 keywords
+  let keywords: KeywordType[] = Array.isArray(analysis.keywords) ? analysis.keywords : [];
   if (keywords.length < 50) {
-    console.warn(`⚠️ [Keywords] Only ${keywords.length}/50. Generating fallback keywords...`);
-    const fallbackKeywords = generateFallbackKeywords(niche, country, 50 - keywords.length);
-    keywords = [...keywords, ...fallbackKeywords];
+    console.warn(`⚠️ [Keywords] Only ${keywords.length}/50. Generating fallback...`);
+    const fallback = generateFallbackKeywords(niche, country, 50 - keywords.length);
+    keywords = [...keywords, ...fallback];
   }
   keywords = keywords.slice(0, 50);
 
@@ -535,19 +545,26 @@ export async function generateSEOReport(niche: string, country: string) {
     cluster: safeString(kw.cluster, 'General'),
   }));
 
-  keywords = await mapWithConcurrency(keywords, 5, async (kw: any) => {
-    if (kw.cpc === null) return kw;
-    try {
-      let cpcLocal = await convertCurrency(kw.cpc, 'USD', country.toUpperCase());
-      if (!cpcLocal || isNaN(cpcLocal) || cpcLocal <= 0) cpcLocal = kw.cpc * currency.rateToUSD;
-      kw.cpc = Number(cpcLocal.toFixed(2));
-    } catch {
-      kw.cpc = Number((kw.cpc * currency.rateToUSD).toFixed(2));
+  // ✅ FIXED: Explicit types for mapWithConcurrency
+  keywords = await mapWithConcurrency<KeywordType, KeywordType>(
+    keywords,
+    5,
+    async (kw: KeywordType): Promise<KeywordType> => {
+      if (kw.cpc === null) return kw;
+      try {
+        let cpcLocal = await convertCurrency(kw.cpc, 'USD', country.toUpperCase());
+        if (!cpcLocal || isNaN(cpcLocal) || cpcLocal <= 0) {
+          cpcLocal = kw.cpc * currency.rateToUSD;
+        }
+        kw.cpc = Number(cpcLocal.toFixed(2));
+      } catch {
+        kw.cpc = Number((kw.cpc * currency.rateToUSD).toFixed(2));
+      }
+      return kw;
     }
-    return kw;
-  });
+  );
 
-  // ── Extract data ──
+  // Extract data
   const clientValueProp = ensureStringArray(analysis.client_value_proposition);
   const keyInsights = ensureStringArray(analysis.key_insights);
   const immediateActions = ensureStringArray(analysis.immediate_actions);
@@ -578,7 +595,7 @@ export async function generateSEOReport(niche: string, country: string) {
     priority: safeString(c.priority, 'P2'),
   }));
 
-  // ── SERP ──
+  // SERP
   let serp = (cleanOrganicResults.length > 0 ? cleanOrganicResults : []).slice(0, 8).map((r: any, i: number) => ({
     position: i + 1,
     title: r.title || 'Untitled',
@@ -589,7 +606,7 @@ export async function generateSEOReport(niche: string, country: string) {
     gap: 'Opportunity to create localized guide',
   }));
 
-  // ── Content roadmap ──
+  // Content roadmap
   let roadmap = (Array.isArray(analysis.content_roadmap) ? analysis.content_roadmap : []).map((c: any, i: number) => {
     let rawTitle = safeString(c.title, `Guide for ${niche}`);
     rawTitle = rawTitle.replace(/^Week \d+: Week \d+: /i, '').replace(/^Week \d+: /i, '').replace(/^How to How to /i, 'How to ');
@@ -619,7 +636,7 @@ export async function generateSEOReport(niche: string, country: string) {
   const quickWins = Array.isArray(analysis.quick_wins) ? analysis.quick_wins : [];
   const longTermPlays = Array.isArray(analysis.long_term_plays) ? analysis.long_term_plays : [];
 
-  // ── Link acquisition ──
+  // Link acquisition
   const publishers = getPublishers(country);
   const targetSites = publishers.slice(0, 5).map(p => ({
     site: p.name,
@@ -636,7 +653,7 @@ export async function generateSEOReport(niche: string, country: string) {
     `Case Study: ${niche} Success in ${countryName}`,
   ];
 
-  // ── Fallbacks ──
+  // Fallbacks
   const swotFallback = [
     "Strengths: High demand for localized solutions.",
     "Weaknesses: To be validated after audit.",
@@ -667,7 +684,7 @@ export async function generateSEOReport(niche: string, country: string) {
   const reference = `MKT-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // BUILD MARKDOWN (COMPLETE)
+  // BUILD MARKDOWN
   // ═══════════════════════════════════════════════════════════════════════════
 
   let markdown = `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -989,7 +1006,6 @@ Generated by MusePRO Senior Research Division.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `;
 
-  // ── Traffic estimate ──
   let trafficEstimate = 0;
   const validTraffics = roadmap.map((w: any) => w.expected_traffic).filter((v: any) => v !== null && !isNaN(v));
   if (validTraffics.length > 0) {
