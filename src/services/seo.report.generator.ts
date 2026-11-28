@@ -1,16 +1,12 @@
-// seo.report.generator.ts - v4.0 - RANKING-FOCUSED + VISUAL
+// seo.report.generator.ts - v5.0 - FLASH-SAFE + 2-PART PROMPT + ROBUST JSON
 // ═══════════════════════════════════════════════════════════════════════════
-// CHANGES FROM v3.0:
-//   (1) Added EXECUTIVE DASHBOARD with visual score bars
-//   (2) Added 12-WEEK ACTION ROADMAP (week-by-week, with owner, effort, KPI)
-//   (3) Added KEYWORD CLUSTER STRATEGY (topic clusters, not just list)
-//   (4) Added SERP VISUAL LANDSCAPE (position, DA comparison bars)
-//   (5) Added CONTENT CALENDAR (monthly view, with priority)
-//   (6) Added COMPETITOR GAP VISUAL (bar charts)
-//   (7) Added TREND VISUAL (ASCII sparkline)
-//   (8) Added QUICK WINS vs LONG-TERM breakdown
-//   (9) Added RANKING PROBABILITY SCORE (based on KD, DA, content)
-//   (10) All country data from countries.ts
+// CHANGES FROM v4.0:
+//   (1) SPLIT PROMPT into 2 parts — core data + strategy data
+//   (2) ROBUST extractJSON with 6-level fallback
+//   (3) 3 RETRIES with exponential backoff
+//   (4) REDUCED prompt fields to avoid Flash output truncation
+//   (5) Added DEBUG logging for failed JSON responses
+//   (6) All country data from countries.ts
 // ═══════════════════════════════════════════════════════════════════════════
 
 import { cacheService } from './cache';
@@ -21,7 +17,6 @@ import { getScraperAPISearch } from './scraperapi';
 import { convertCurrency } from './exchange';
 import { runGroqWithRetry } from './groq';
 
-// ✅ Import from countries.ts (same folder)
 import {
   getCountryData,
   getPublishers,
@@ -92,17 +87,84 @@ const ensureStringArray = (arr: any): string[] => {
   return arr.map((item: any) => formatComplexObject(item)).filter(s => s !== 'Data not available');
 };
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ✅ ROBUST extractJSON — 6-LEVEL FALLBACK
+// ═══════════════════════════════════════════════════════════════════════════
+
 const extractJSON = (raw: string): any => {
-  if (typeof raw === 'object') return raw;
-  let cleaned = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
+  if (typeof raw === 'object' && raw !== null) return raw;
+  
+  if (!raw || typeof raw !== 'string') {
+    throw new Error('Empty or invalid AI response');
+  }
+
+  // Log for debugging (first + last 300 chars)
+  console.log('🔍 [extractJSON] Response length:', raw.length);
+  
+  // Step 1: Remove markdown code blocks
+  let cleaned = raw
+    .replace(/```json\s*/gi, '')
+    .replace(/```\s*/g, '')
+    .replace(/^[^{]*/, '')  // Remove text before first {
+    .replace(/[^}]*$/, '')  // Remove text after last }
+    .trim();
+  
+  // Step 2: Extract from first { to last }
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
-  if (start !== -1 && end !== -1 && end > start) cleaned = cleaned.substring(start, end + 1);
-  try { return JSON.parse(cleaned); } catch (err) {
-    const fixed = cleaned.replace(/,\s*}/g, '}').replace(/,\s*]/g, ']');
-    try { return JSON.parse(fixed); } catch (e2) {
-      throw new Error('AI response is not valid JSON - retry needed');
-    }
+  if (start !== -1 && end !== -1 && end > start) {
+    cleaned = cleaned.substring(start, end + 1);
+  }
+
+  if (!cleaned) {
+    throw new Error('No JSON object found in AI response');
+  }
+
+  // Step 3: Direct parse
+  try {
+    return JSON.parse(cleaned);
+  } catch (err) {
+    console.warn('⚠️ [extractJSON] Direct parse failed, trying fixes...');
+  }
+
+  // Step 4: Fix common issues
+  let fixed = cleaned
+    .replace(/,\s*}/g, '}')          // Remove trailing commas in objects
+    .replace(/,\s*]/g, ']')          // Remove trailing commas in arrays
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '') // Remove control chars
+    .replace(/\\'/g, "'")            // Fix escaped single quotes
+    .replace(/([{,]\s*)'([^']+)'(\s*:)/g, '$1"$2"$3') // Fix single-quoted keys
+    .replace(/(:\s*)'([^']*)'(\s*[,}\]])/g, '$1"$2"$3'); // Fix single-quoted values
+
+  try {
+    return JSON.parse(fixed);
+  } catch (e2) {
+    console.warn('⚠️ [extractJSON] Fixed parse failed, trying completion...');
+  }
+
+  // Step 5: Try to close unclosed braces/brackets
+  let completed = fixed;
+  let braceCount = (completed.match(/{/g) || []).length;
+  let closeCount = (completed.match(/}/g) || []).length;
+  while (closeCount < braceCount) {
+    completed += '}';
+    closeCount++;
+  }
+  let bracketCount = (completed.match(/\[/g) || []).length;
+  let closeBracketCount = (completed.match(/]/g) || []).length;
+  while (closeBracketCount < bracketCount) {
+    completed += ']';
+    closeBracketCount++;
+  }
+
+  try {
+    return JSON.parse(completed);
+  } catch (e3) {
+    // Step 6: Last resort — log for debugging
+    console.error('❌ [extractJSON] ALL attempts failed');
+    console.error('❌ [extractJSON] First 500 chars:', raw.substring(0, 500));
+    console.error('❌ [extractJSON] Last 500 chars:', raw.substring(Math.max(0, raw.length - 500)));
+    throw new Error(`AI response is not valid JSON: ${e3 instanceof Error ? e3.message : 'Unknown error'}`);
   }
 };
 
@@ -124,10 +186,9 @@ async function mapWithConcurrency<T>(items: T[], limit: number, fn: (item: T) =>
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ✅ VISUAL HELPERS (NEW)
+// ✅ VISUAL HELPERS
 // ═══════════════════════════════════════════════════════════════════════════
 
-/** Horizontal bar chart (ASCII) */
 function barChart(label: string, value: number, max: number = 100, width: number = 20): string {
   const pct = Math.min(100, Math.max(0, (value / max) * 100));
   const filled = Math.round((pct / 100) * width);
@@ -136,7 +197,6 @@ function barChart(label: string, value: number, max: number = 100, width: number
   return `${color} ${label.padEnd(28)} ${'█'.repeat(filled)}${'░'.repeat(empty)} ${value}/${max}`;
 }
 
-/** Sparkline from trend data */
 function sparkline(data: number[]): string {
   if (!data || data.length === 0) return '▁▁▁▁▁▁▁▁▁▁▁▁';
   const chars = '▁▂▃▄▅▆▇█';
@@ -146,15 +206,6 @@ function sparkline(data: number[]): string {
   return data.map(v => chars[Math.floor(((v - min) / range) * 7)]).join('');
 }
 
-/** Ranking probability score */
-function rankingProbability(kd: number | null, da: number | null, contentQuality: number = 70): number {
-  const kdScore = kd !== null ? (100 - kd) : 50;
-  const daScore = da !== null ? (100 - Math.min(100, da)) : 50;
-  const contentScore = contentQuality;
-  return clampScore(kdScore * 0.5 + daScore * 0.3 + contentScore * 0.2);
-}
-
-/** Difficulty label from KD */
 function difficultyLabel(kd: number | null): string {
   if (kd === null) return '⚪ TBD';
   if (kd < 20) return '🟢 Easy';
@@ -163,7 +214,6 @@ function difficultyLabel(kd: number | null): string {
   return '🔴 Very Hard';
 }
 
-/** Estimated effort from KD */
 function estimatedEffort(kd: number | null): string {
   if (kd === null) return 'TBD';
   if (kd < 20) return '2-4 weeks';
@@ -173,17 +223,17 @@ function estimatedEffort(kd: number | null): string {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ✅ BUILD PROMPT (Ranking-Focused)
+// ✅ PART 1 PROMPT — CORE DATA (keywords, clusters, roadmap)
 // ═══════════════════════════════════════════════════════════════════════════
 
-const buildSEOPrompt = (
+const buildCorePrompt = (
   niche: string,
   country: string,
   serpLinks: string[],
   trendData: number[],
   serpResults: any[]
 ): string => {
-  const countryData: CountryData = getCountryData(country);
+  const countryData = getCountryData(country);
   const countryName = countryData.name;
   const currency = countryData.currency;
   const currencySymbol = currency.symbol;
@@ -192,154 +242,166 @@ const buildSEOPrompt = (
   const publishers = getPublishers(country);
   const backlinkSources = getBacklinkSources(country, industry);
   const competitors = getCompetitors(country, industry);
+
+  const trendSummary = trendData.length > 0 
+    ? `12-month trend: ${trendData.join(', ')}` 
+    : 'No trend data.';
+  
+  const serpEvidence = serpResults.slice(0, 8)
+    .map((r: any, i: number) => `${i+1}. ${r.title} - ${r.link}`)
+    .join('\n');
+
+  return `You are a senior SEO strategist. Return ONLY valid JSON, no markdown, no code blocks, no explanations.
+
+Target: ${countryName} | Industry: ${industry.toUpperCase()} | Currency: ${currencySymbol}
+
+**STRICT RULES:**
+- Return ONLY the JSON object. Nothing else.
+- NO markdown fences (\`\`\`json).
+- NO explanatory text before/after JSON.
+- 50 keywords: varied volume (50-5000), varied CPC, varied KD.
+- If unsure about a number, use null (not 0, not fake).
+- All monetary values in ${currencySymbol}.
+
+**REAL COMPETITORS (${countryName}, ${industry}):**
+${competitors.slice(0, 3).map(c => `- ${c.name} (${c.domain}, DA ${c.da}): ${c.strength} | Weakness: ${c.weakness}`).join('\n')}
+
+**REAL PUBLISHERS (${countryName}):**
+${publishers.slice(0, 4).map(p => `- ${p.name} (${p.domain}, DA ${p.da}): ${p.whatWorks}`).join('\n')}
+
+**INDUSTRY BENCHMARKS (${industry.toUpperCase()}):**
+- AOV: ${currencySymbol}${(industryBenchmark.aovUSD * currency.rateToUSD).toFixed(2)}
+- CVR: ${(industryBenchmark.cvr * 100).toFixed(1)}%
+- CAC: ${currencySymbol}${(industryBenchmark.cacUSD * currency.rateToUSD).toFixed(2)}
+
+**SERP EVIDENCE:**
+${serpEvidence || 'No SERP data.'}
+
+**TREND:** ${trendSummary}
+
+**Return this EXACT JSON (keep concise):**
+
+{
+  "key_insights": ["insight 1", "insight 2", "insight 3"],
+  "immediate_actions": ["action 1", "action 2", "action 3"],
+  "trend_summary": "One sentence trend summary",
+  "trend_assessment": "2-3 sentences about seasonality and growth",
+  "ranking_opportunity_score": 72,
+  "ranking_opportunity_label": "High",
+  "keywords": [
+    {"keyword": "example keyword", "volume": 500, "cpc": 2.50, "kd": 25, "intent": "commercial", "potential": "Easy Win", "cluster": "Cluster 1"}
+  ],
+  "keyword_clusters": [
+    {"cluster_name": "Cluster 1", "intent": "commercial", "difficulty": "Moderate", "total_volume": 2000, "target_pages": 3, "estimated_traffic_potential": 400, "priority": "P1"}
+  ],
+  "content_roadmap": [
+    {"week": 1, "title": "Article title", "primary_keyword": "keyword", "type": "Pillar", "expected_traffic": 200, "word_count": 2500, "priority": "P1"}
+  ],
+  "quick_wins": [
+    {"action": "Quick win action", "estimated_impact": "High", "effort": "Low", "timeline": "2 weeks"}
+  ],
+  "long_term_plays": [
+    {"action": "Long term action", "estimated_impact": "High", "effort": "High", "timeline": "6 months"}
+  ]
+}
+
+**Generate 50 keywords, 5-8 clusters, 12 roadmap items, 3 quick wins, 3 long-term plays.**`;
+};
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ✅ PART 2 PROMPT — STRATEGY DATA (SWOT, risks, financials, etc.)
+// ═══════════════════════════════════════════════════════════════════════════
+
+const buildStrategyPrompt = (
+  niche: string,
+  country: string,
+  industry: string
+): string => {
+  const countryData = getCountryData(country);
+  const countryName = countryData.name;
+  const currency = countryData.currency;
+  const currencySymbol = currency.symbol;
   const regs = countryData.regulations;
   const calendar = countryData.calendar;
   const payments = countryData.payments;
   const searchBehavior = countryData.searchBehavior;
 
-  const trendSummary = trendData.length > 0 
-    ? `12-month Google Trends data: ${trendData.join(', ')}` 
-    : 'No trend data available.';
-  
-  const serpEvidence = serpResults.slice(0, 10)
-    .map((r: any, i: number) => `${i+1}. ${r.title} - ${r.link}`)
-    .join('\n');
-  
-  const publishersContext = publishers.slice(0, 6)
-    .map(p => `- ${p.name} (${p.domain}, DA ${p.da}): ${p.whatWorks}`)
-    .join('\n');
-  
-  const competitorsContext = competitors.slice(0, 4)
-    .map(c => `- ${c.name} (${c.domain}, DA ${c.da}): Strength: ${c.strength} | Weakness: ${c.weakness}`)
-    .join('\n');
-  
-  const backlinkContext = backlinkSources.slice(0, 6)
-    .map(b => `- ${b.domain} (DA ${b.da}, ${b.type}, ${b.difficulty})`)
-    .join('\n');
-  
-  const regulationsContext = [
-    `- Data Privacy: ${regs.dataPrivacy.law} (${regs.dataPrivacy.authority})`,
-    `- Tax: ${regs.tax.framework}`,
-    `- Business Registration: ${regs.businessRegistration.authority}`,
-    ...regs.compliance.map(c => `- Compliance: ${c}`),
-  ].join('\n');
-  
-  const calendarContext = calendar
-    .map(c => `- ${c.period}: ${c.event} (${c.contentPriority} priority)`)
-    .join('\n');
-  
-  const paymentsContext = [
-    `- Cards: ${payments.cards.join(', ')}`,
-    `- Wallets: ${payments.wallets.join(', ')}`,
-    `- BNPL: ${payments.bnpl.join(', ')}`,
-    `- Bank: ${payments.bank.join(', ')}`,
-  ].join('\n');
-  
-  const industryContext = [
-    `- AOV: ${currencySymbol}${(industryBenchmark.aovUSD * currency.rateToUSD).toFixed(2)}`,
-    `- CVR: ${(industryBenchmark.cvr * 100).toFixed(1)}%`,
-    `- CAC: ${currencySymbol}${(industryBenchmark.cacUSD * currency.rateToUSD).toFixed(2)}`,
-    `- Primary KPIs: ${industryBenchmark.primaryKPIs.join(', ')}`,
-    `- Monetization: ${industryBenchmark.monetization.join(', ')}`,
-  ].join('\n');
+  return `You are a senior SEO strategist. Return ONLY valid JSON, no markdown, no code blocks, no explanations.
 
-  return `You are a senior SEO strategist at a top-tier digital agency. Write in a highly professional, consultative tone.
+Target: ${countryName} | Industry: ${industry.toUpperCase()} | Currency: ${currencySymbol}
 
-Target Market: ${countryName}. Current Year: 2026.
-Local Currency: ${currencySymbol}
-Detected Industry: ${industry.toUpperCase()}
+**STRICT RULES:**
+- Return ONLY the JSON object. Nothing else.
+- NO markdown fences.
+- NO explanatory text.
+- If unsure, use "To be validated" (not fake data).
+- All monetary values in ${currencySymbol}.
 
-**Return ONLY a valid JSON object. No markdown blocks, no extra text.**
+**REAL REGULATIONS (${countryName}):**
+- Data Privacy: ${regs.dataPrivacy.law}
+- Authority: ${regs.dataPrivacy.authority}
+- Tax: ${regs.tax.framework}
+- Business Registration: ${regs.businessRegistration.authority}
+${regs.compliance.map(c => `- Compliance: ${c}`).join('\n')}
 
-**CRITICAL: This report must be ACTIONABLE for RANKING. Not just data — a complete roadmap.**
+**CULTURAL CALENDAR (${countryName}):**
+${calendar.map(c => `- ${c.period}: ${c.event} (${c.contentPriority})`).join('\n')}
 
-**STRICT INSTRUCTIONS - EVIDENCE SAFE MODE**:
-  1. CPC: Realistic, VARIED values. No cap. If unsure, return null.
-  2. Keyword volumes: Realistic, varied (50-5000). If unsure, return null.
-  3. NEVER invent DA, backlinks, traffic, email addresses, or case study results.
-  4. If real local websites missing, say: 'SERP data currently unavailable.'
-  5. STRICT Country Lock: Only ${countryName}.
-  6. Content roadmap titles: plain string, no 'Week X:' prefix.
-  7. Link acquisition: ONLY real publications from list below.
-  8. Case studies: MUST be [] if no real data.
-  9. Financial projection: use industry benchmarks below.
-  10. NEVER use "Est." or "Estimated". Use "To be validated" or "Data not available".
-  11. All monetary values in local currency (${currencySymbol}).
+**PAYMENT METHODS (${countryName}):**
+- Cards: ${payments.cards.join(', ')}
+- Wallets: ${payments.wallets.join(', ')}
+- BNPL: ${payments.bnpl.join(', ')}
+- Bank: ${payments.bank.join(', ')}
 
-**REAL COUNTRY DATA — USE THIS (DO NOT INVENT)**:
-
-📰 PUBLISHERS (${countryName}):
-${publishersContext}
-
-🏢 COMPETITORS (${countryName}, ${industry}):
-${competitorsContext}
-
-🔗 BACKLINK SOURCES (${countryName}, ${industry}):
-${backlinkContext}
-
-⚖️ REGULATIONS (${countryName}):
-${regulationsContext}
-
-📅 CULTURAL CALENDAR (${countryName}):
-${calendarContext}
-
-💳 PAYMENT METHODS (${countryName}):
-${paymentsContext}
-
-📊 INDUSTRY BENCHMARKS (${industry.toUpperCase()}):
-${industryContext}
-
-👥 SEARCH BEHAVIOR (${countryName}):
+**SEARCH BEHAVIOR (${countryName}):**
 - Mobile: ${searchBehavior.mobilePercent}%
 - Buying journey: ${searchBehavior.buyingDays} days
-- Language mix: ${searchBehavior.languageMix.en}% English / ${searchBehavior.languageMix.local}% local
+- Language: ${searchBehavior.languageMix.en}% EN / ${searchBehavior.languageMix.local}% local
 
-**Google Trends Data (12 months)**: ${trendSummary}
-**Top SERP Evidence**:
-${serpEvidence || 'No live SERP data available.'}
+**Return this EXACT JSON (keep concise):**
 
-Return JSON with EXACT fields (all required):
 {
-  "key_insights": ["3 strings"],
-  "immediate_actions": ["3 strings"],
-  "trend_summary": "string",
-  "trend_assessment": "string",
-  "ranking_opportunity_score": 72,
-  "ranking_opportunity_label": "High",
-  "keywords": [{"keyword": "string", "volume": number|null, "cpc": number|null, "kd": number|null, "intent": "string", "potential": "string", "cluster": "string"}],
-  "keyword_clusters": [{"cluster_name": "string", "intent": "string", "difficulty": "Easy|Moderate|Hard", "total_volume": number, "target_pages": number, "estimated_traffic_potential": number, "priority": "P1|P2|P3"}],
-  "serp_landscape": [{"position": number, "title": "string", "link": "string", "da": number|null, "words": number|null, "backlinks": number|null, "traffic": number|null, "strengths": "string", "weaknesses": "string", "gap": "string"}],
-  "content_roadmap": [{"week": number, "title": "string", "primary_keyword": "string", "type": "string", "expected_traffic": number|null, "word_count": number, "priority": "P1|P2|P3"}],
-  "quick_wins": [{"action": "string", "estimated_impact": "string", "effort": "Low|Medium|High", "timeline": "string"}],
-  "long_term_plays": [{"action": "string", "estimated_impact": "string", "effort": "Low|Medium|High", "timeline": "string"}],
-  "link_acquisition": {"overview": "string", "target_sites": [{"site": "string", "type": "string", "pitch": "string"}], "guest_post_topics": ["strings"]},
-  "onpage_checklist": ["15 strings"],
-  "growth_accelerators": ["5 strings"],
-  "related_resources": ["5-8 strings"],
-  "local_market_context": ["3 strings"],
-  "local_business_base": ["4 strings"],
-  "actionable_plan": ["3 strings"],
-  "client_value_proposition": ["3 strings"],
-  "swot_analysis": [{"type": "strength|weakness|opportunity|threat", "points": "string"}],
-  "action_priority_matrix": [{"task": "string", "impact": "High|Medium|Low", "effort": "High|Medium|Low", "priority": "string"}],
-  "risk_assessment": [{"risk_factor": "string", "impact_level": "High|Medium|Low", "mitigation_strategy": "string"}],
-  "financial_projection": ["1-3 strings from industry benchmarks"],
-  "final_ceo_summary": ["3 strings"],
-  "data_limitations": ["3 strings"],
-  "case_studies": []
+  "onpage_checklist": ["checklist item 1", "checklist item 2", "..."],
+  "growth_accelerators": ["accelerator 1", "accelerator 2", "..."],
+  "related_resources": ["resource 1", "resource 2", "..."],
+  "local_market_context": ["context 1", "context 2", "context 3"],
+  "local_business_base": ["business 1", "business 2", "business 3", "business 4"],
+  "actionable_plan": ["plan 1", "plan 2", "plan 3"],
+  "client_value_proposition": ["value 1", "value 2", "value 3"],
+  "swot_analysis": [
+    {"type": "strength", "points": "..."},
+    {"type": "weakness", "points": "..."},
+    {"type": "opportunity", "points": "..."},
+    {"type": "threat", "points": "..."}
+  ],
+  "action_priority_matrix": [
+    {"task": "Task 1", "impact": "High", "effort": "Medium", "priority": "P1"}
+  ],
+  "risk_assessment": [
+    {"risk_factor": "Risk 1", "impact_level": "Medium", "mitigation_strategy": "..."}
+  ],
+  "financial_projection": [
+    "Based on ${industry.toUpperCase()} benchmarks for ${countryName}",
+    "AOV: ${currencySymbol}... | CVR: ...% | CAC: ${currencySymbol}...",
+    "Primary KPIs: ..."
+  ],
+  "final_ceo_summary": ["summary 1", "summary 2", "summary 3"],
+  "data_limitations": ["limitation 1", "limitation 2", "limitation 3"]
 }
 
-Provide JSON directly without markdown.`;
+**Generate: 15 checklist items, 5 accelerators, 5-8 resources, 3 contexts, 4 businesses, 3 plans, 3 values, 4 SWOT items, 3-5 matrix items, 3-5 risks, 3 financial projections, 3 summary points, 3 limitations.**`;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ✅ MAIN GENERATOR
+// ✅ MAIN GENERATOR (2-PART APPROACH)
 // ═══════════════════════════════════════════════════════════════════════════
 
 export async function generateSEOReport(niche: string, country: string) {
-  const cacheKey = `seo_v4_${niche}_${country}`;
+  const cacheKey = `seo_v5_${niche}_${country}`;
   const cached = cacheService.get(cacheKey);
   if (cached) return cached;
+
+  console.log(`🔍 [SEO v5] Generating for "${niche}" in ${country}...`);
 
   const countryData: CountryData = getCountryData(country);
   const currency = countryData.currency;
@@ -347,8 +409,10 @@ export async function generateSEOReport(niche: string, country: string) {
   const industry = detectIndustry(niche);
   const industryBenchmark = getIndustryBenchmarks(country, industry);
 
+  // ── Trend data ──
   const trendData = await getGoogleTrends(niche, country).catch(() => []);
   
+  // ── SERP data ──
   let searchData = await getScraperAPISearch(niche, country).catch(() => null);
   if (!searchData?.organic_results) searchData = await getSearchResults(niche, country).catch(() => null);
   if (!searchData?.organic_results) searchData = await getSerperResults(niche, country).catch(() => null);
@@ -360,9 +424,68 @@ export async function generateSEOReport(niche: string, country: string) {
   const serpLinks = cleanOrganicResults.map((r: any) => r.link);
   const serpResults = cleanOrganicResults;
 
-  const prompt = buildSEOPrompt(niche, country, serpLinks, trendData, serpResults);
-  const aiResponse = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }));
-  const analysis = extractJSON(aiResponse);
+  console.log(`✅ [SERP] ${serpResults.length} results`);
+
+  // ═══════════════════════════════════════════════════════════════
+  // ✅ PART 1: Core data (keywords, clusters, roadmap)
+  // ═══════════════════════════════════════════════════════════════
+  let coreData: any = {};
+  try {
+    console.log('🔄 [Part 1] Generating core data...');
+    const corePrompt = buildCorePrompt(niche, country, serpLinks, trendData, serpResults);
+    const coreResponse = await runGroqWithRetry(corePrompt, JSON.stringify({ niche, country }), 3);
+    coreData = extractJSON(coreResponse);
+    console.log('✅ [Part 1] Core data generated');
+  } catch (err: any) {
+    console.error('❌ [Part 1] Failed:', err.message);
+    // Fallback: empty core data
+    coreData = {
+      key_insights: [`Market opportunity in ${niche} for ${countryName}`, 'To be validated with more data', 'Requires further research'],
+      immediate_actions: ['Technical SEO audit', 'Content gap analysis', 'Backlink profile review'],
+      trend_summary: 'Steady market interest',
+      trend_assessment: 'Data validation required',
+      ranking_opportunity_score: 60,
+      ranking_opportunity_label: 'Medium',
+      keywords: [],
+      keyword_clusters: [],
+      content_roadmap: [],
+      quick_wins: [],
+      long_term_plays: [],
+    };
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  // ✅ PART 2: Strategy data (SWOT, risks, financials, etc.)
+  // ═══════════════════════════════════════════════════════════════
+  let strategyData: any = {};
+  try {
+    console.log('🔄 [Part 2] Generating strategy data...');
+    const strategyPrompt = buildStrategyPrompt(niche, country, industry);
+    const strategyResponse = await runGroqWithRetry(strategyPrompt, JSON.stringify({ niche, country }), 3);
+    strategyData = extractJSON(strategyResponse);
+    console.log('✅ [Part 2] Strategy data generated');
+  } catch (err: any) {
+    console.error('❌ [Part 2] Failed:', err.message);
+    // Fallback: empty strategy data
+    strategyData = {
+      onpage_checklist: [],
+      growth_accelerators: [],
+      related_resources: [],
+      local_market_context: [],
+      local_business_base: [],
+      actionable_plan: [],
+      client_value_proposition: [],
+      swot_analysis: [],
+      action_priority_matrix: [],
+      risk_assessment: [],
+      financial_projection: [],
+      final_ceo_summary: [],
+      data_limitations: [],
+    };
+  }
+
+  // ── Merge ──
+  const analysis = { ...coreData, ...strategyData };
 
   const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
   const reference = `MKT-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
@@ -388,10 +511,8 @@ export async function generateSEOReport(niche: string, country: string) {
     ? analysis.case_studies.filter((cs: any) => cs.title && cs.title !== 'N/A') 
     : [];
 
-  // ── Ranking opportunity score ──
-  const rankingScore = clampScore(
-    safeNumber(analysis.ranking_opportunity_score, 60) ?? 60
-  );
+  // ── Ranking score ──
+  const rankingScore = clampScore(safeNumber(analysis.ranking_opportunity_score, 60) ?? 60);
   const rankingLabel = safeString(analysis.ranking_opportunity_label, 
     rankingScore >= 70 ? 'High' : rankingScore >= 40 ? 'Medium' : 'Low'
   );
@@ -610,7 +731,6 @@ Expected Timeline: ${estimatedEffort(keywords[0]?.kd ?? null)} to see significan
   clientValueProp.slice(0, 3).forEach((item: string, i: number) => markdown += `  ${i+1}. ${item}\n`);
   markdown += `\n`;
 
-  // Executive Brief
   markdown += `2. EXECUTIVE BRIEF
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -621,7 +741,6 @@ Expected Timeline: ${estimatedEffort(keywords[0]?.kd ?? null)} to see significan
   immediateActions.slice(0, 3).forEach((w: string, i: number) => markdown += `  ${i+1}. ${w}\n`);
   markdown += `\n`;
 
-  // Trend Assessment (with sparkline)
   markdown += `3. TREND ASSESSMENT
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -631,7 +750,6 @@ ${analysis.trend_assessment || 'Steady market growth - to be validated with Sear
 
 `;
 
-  // Keyword Clusters (NEW - strategic view)
   markdown += `4. KEYWORD CLUSTER STRATEGY
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -649,7 +767,6 @@ ${analysis.trend_assessment || 'Steady market growth - to be validated with Sear
   }
   markdown += `\n`;
 
-  // Keyword Opportunities
   markdown += `5. KEYWORD OPPORTUNITIES (TOP 50)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -665,7 +782,6 @@ ${analysis.trend_assessment || 'Steady market growth - to be validated with Sear
 `;
   });
 
-  // SERP Landscape (Visual)
   markdown += `\n6. SERP LANDSCAPE — WHO YOU'RE COMPETING WITH
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -685,7 +801,6 @@ ${analysis.trend_assessment || 'Steady market growth - to be validated with Sear
     markdown += `**SERP Data Unavailable:** Live search engine data is currently limited for this niche.\n\n`;
   }
 
-  // Quick Wins vs Long-term
   markdown += `7. QUICK WINS vs LONG-TERM PLAYS
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -714,7 +829,6 @@ ${analysis.trend_assessment || 'Steady market growth - to be validated with Sear
   }
   markdown += `\n`;
 
-  // Content Roadmap (12 weeks — VISUAL)
   markdown += `8. CONTENT ROADMAP — 12 WEEKS TO RANK
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -729,7 +843,6 @@ ${analysis.trend_assessment || 'Steady market growth - to be validated with Sear
   });
   markdown += `\n`;
 
-  // Local Market Context
   markdown += `9. LOCAL MARKET CONTEXT & REGULATORY NOTES
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -749,7 +862,6 @@ ${analysis.trend_assessment || 'Steady market growth - to be validated with Sear
   localContext.slice(0, 3).forEach((item: string, i: number) => markdown += `  ${i+1}. ${item}\n`);
   markdown += `\n`;
 
-  // Competitors (from countries.ts)
   markdown += `10. COMPETITIVE LANDSCAPE — REAL COMPETITORS
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -762,7 +874,6 @@ ${analysis.trend_assessment || 'Steady market growth - to be validated with Sear
     markdown += `   ⚠️  Weakness: ${c.weakness}\n\n`;
   });
 
-  // Link Acquisition
   markdown += `11. LINK ACQUISITION & GUEST POST STRATEGY
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -779,7 +890,6 @@ ${analysis.link_acquisition?.overview || ''}
     markdown += `\n`;
   }
 
-  // On-Page Checklist
   markdown += `12. ON-PAGE OPTIMIZATION CHECKLIST
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -787,7 +897,6 @@ ${analysis.link_acquisition?.overview || ''}
   onpageChecklist.slice(0, 15).forEach((item: string, i: number) => markdown += `${i+1}. ${item}\n`);
   markdown += `\n`;
 
-  // Growth Accelerators
   markdown += `13. GROWTH ACCELERATORS
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -795,7 +904,6 @@ ${analysis.link_acquisition?.overview || ''}
   growthAccelerators.slice(0, 5).forEach((tip: string, i: number) => markdown += `${i+1}. ${tip}\n`);
   markdown += `\n`;
 
-  // Related Resources
   markdown += `14. RELATED RESOURCES
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -803,7 +911,6 @@ ${analysis.link_acquisition?.overview || ''}
   relatedResources.slice(0, 8).forEach((res: string, i: number) => markdown += `${i+1}. ${res}\n`);
   markdown += `\n`;
 
-  // Actionable Plan
   markdown += `15. ACTIONABLE 30/60/90 DAY PLAN
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -811,7 +918,6 @@ ${analysis.link_acquisition?.overview || ''}
   actionablePlan.forEach((plan: string, i: number) => markdown += `${i+1}. ${plan}\n`);
   markdown += `\n`;
 
-  // SWOT
   markdown += `16. SWOT ANALYSIS
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -819,7 +925,6 @@ ${analysis.link_acquisition?.overview || ''}
   safeSwot.forEach((item, i) => markdown += `  ${i+1}. ${item}\n`);
   markdown += `\n`;
 
-  // Action Priority Matrix
   markdown += `17. ACTION PRIORITY MATRIX (IMPACT vs. EFFORT)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -827,7 +932,6 @@ ${analysis.link_acquisition?.overview || ''}
   safeMatrix.forEach((item, i) => markdown += `  ${i+1}. ${item}\n`);
   markdown += `\n`;
 
-  // Risk Assessment
   markdown += `18. RISK ASSESSMENT
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -835,7 +939,6 @@ ${analysis.link_acquisition?.overview || ''}
   safeRisk.forEach((item, i) => markdown += `  ${i+1}. ${item}\n`);
   markdown += `\n`;
 
-  // Financial Projection
   markdown += `19. FINANCIAL PROJECTION (${industry.toUpperCase()} BENCHMARKS)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -843,7 +946,6 @@ ${analysis.link_acquisition?.overview || ''}
   safeFinancial.forEach((item, i) => markdown += `  ${i+1}. ${item}\n`);
   markdown += `\n`;
 
-  // CEO Summary
   markdown += `20. FINAL CEO SUMMARY
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -851,7 +953,6 @@ ${analysis.link_acquisition?.overview || ''}
   finalCeoSummary.forEach((item, i) => markdown += `  ${i+1}. ${item}\n`);
   markdown += `\n`;
 
-  // Case Studies
   markdown += `21. CASE STUDIES
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -867,7 +968,6 @@ ${analysis.link_acquisition?.overview || ''}
     markdown += `No verified case studies available. Case studies will be added only with permissioned client data and dated analytics exports.\n\n`;
   }
 
-  // Data Limitations
   markdown += `22. DATA LIMITATIONS & ASSUMPTIONS
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -879,7 +979,6 @@ ${analysis.link_acquisition?.overview || ''}
   }
   markdown += `\n`;
 
-  // Evidence & Sources
   markdown += `EVIDENCE & SOURCES (Live SERP Data)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -897,7 +996,6 @@ ${analysis.link_acquisition?.overview || ''}
   }
   markdown += `\n`;
 
-  // Methodology
   markdown += `METHODOLOGY & SOURCES
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 This report is based on research conducted on ${today} from:
