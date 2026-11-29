@@ -1,5 +1,3 @@
-Seo.report.generator
- · TS
 // seo.report.generator.ts - v7.0 - DATA-GROUNDED, NO EMPTY SECTIONS
 // ═══════════════════════════════════════════════════════════════════════════
 // v7.0 CHANGES (over v6.4):
@@ -1547,3 +1545,4 @@ ${LINE}
   cacheService.set(cacheKey, result, degraded ? CACHE_TTL_DEGRADED : CACHE_TTL_OK);
   return result;
 }
+ 
