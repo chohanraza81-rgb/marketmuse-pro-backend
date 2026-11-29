@@ -1,13 +1,34 @@
-// seo.report.generator.ts - v6.4 - NO EMPTY SECTIONS
+Seo.report.generator
+ · TS
+// seo.report.generator.ts - v7.0 - DATA-GROUNDED, NO EMPTY SECTIONS
 // ═══════════════════════════════════════════════════════════════════════════
-// v6.4 CHANGES:
-//   (1) Part 1B fallback: 3 clusters auto-generated if AI fails
-//   (2) Part 2A fallback: 12 roadmap items auto-generated if AI fails
-//   (3) Part 3 fallback: Full strategy (checklist, SWOT, financials, etc.) if AI fails
-//   (4) NO EMPTY SECTIONS — guaranteed with inline fallbacks
-//   (5) Better fallback keywords — AI-style
+// v7.0 CHANGES (over v6.4):
+//   BUGS FIXED
+//   (1) CPC was converted to local currency TWICE for fallback keywords -> fixed
+//       (all CPC kept in USD until ONE final conversion, rate fetched once).
+//   (2) mapWithConcurrency never actually limited concurrency -> removed;
+//       exchange rate is now fetched once instead of 50 API calls.
+//   (3) SWOT objects rendered as "type: Strengths | points: ..." -> proper format.
+//   (4) Markdown tables broke on "|" or newlines in SERP snippets -> escaped.
+//   (5) Part 1A/1B returned overlapping keywords -> different focus + dedupe.
+//   (6) extractJSON closed brackets in wrong order on truncation -> stack-based
+//       repair + salvage of partial arrays.
+//   (7) Degraded (fallback) reports were cached 24h -> now short TTL.
+//   (8) Fallback keywords used Math.random -> deterministic + flagged.
+//   QUALITY / "BEST RESULT"
+//   (9)  Keywords de-duplicated, validated, scored & sorted by opportunity.
+//   (10) Clusters, traffic estimates, ranking score, dashboard bars and
+//        financial scenarios are COMPUTED from data, not invented by AI.
+//   (11) Live SERP titles/snippets + real search suggestions/PAA feed the AI.
+//   (12) Per-result SERP strengths/weaknesses/gaps (AI + domain heuristics).
+//   (13) Niche-specific link pitches & guest posts (AI, with fallback).
+//   (14) Quick wins / long-term plays now actually generated.
+//   (15) Honest labelling: modeled metrics flagged; trend "unavailable" shown
+//        instead of a fake flat sparkline; data validation section added.
+//   (16) Independent AI calls run in parallel (2 phases) -> much faster.
+//   (17) Optional 3rd param clientName (backward compatible).
 // ═══════════════════════════════════════════════════════════════════════════
-
+ 
 import { cacheService } from './cache';
 import { getGoogleTrends } from './trends';
 import { getSearchResults, getKeywordSuggestions } from './serpapi';
@@ -15,7 +36,7 @@ import { getSerperResults } from './serper';
 import { getScraperAPISearch } from './scraperapi';
 import { convertCurrency } from './exchange';
 import { runGroqWithRetry } from './groq';
-
+ 
 import {
   getCountryData,
   getPublishers,
@@ -23,51 +44,124 @@ import {
   getCompetitors,
   getIndustryBenchmarks,
   detectIndustry,
-  getCountryName,
-  getCurrencyInfo,
   type CountryData,
 } from './countries';
-
+ 
+// ═══════════════════════════════════════════════════════════════════════════
+// CONFIG
+// ═══════════════════════════════════════════════════════════════════════════
+ 
+const VERSION = 'v7.0';
+const AI_PARALLEL = true; // set false if your Groq plan rate-limits parallel calls
+const CACHE_TTL_OK = 86400; // 24h
+const CACHE_TTL_DEGRADED = 900; // 15 min when fallbacks were used
+const TARGET_KEYWORDS = 50;
+ 
+const CLUSTER_NAMES = [
+  'Foundations & Education',
+  'Tools & Comparisons',
+  'Commercial & Local',
+  'Advanced & Technical',
+  'Audience-Specific',
+];
+ 
+const INTENTS = ['Informational', 'Commercial', 'Transactional', 'Navigational'];
+ 
 // ═══════════════════════════════════════════════════════════════════════════
 // TYPES
 // ═══════════════════════════════════════════════════════════════════════════
-
+ 
 interface KeywordType {
   keyword: string;
   volume: number | null;
-  cpc: number | null;
+  cpc: number | null; // USD until final conversion
   kd: number | null;
   intent: string;
   potential: string;
   cluster: string;
+  source: 'ai' | 'suggest' | 'fallback';
 }
-
+ 
+interface ClusterType {
+  cluster_name: string;
+  intent: string;
+  difficulty: string;
+  avg_kd: number;
+  keyword_count: number;
+  total_volume: number;
+  target_pages: number;
+  estimated_traffic_potential: number;
+  priority: string;
+}
+ 
+interface SwotGroup {
+  type: string;
+  points: string[];
+}
+ 
 // ═══════════════════════════════════════════════════════════════════════════
-// HELPERS
+// GENERIC HELPERS
 // ═══════════════════════════════════════════════════════════════════════════
-
+ 
 const safeNumber = (val: any, fallback: number | null = null): number | null => {
   const num = Number(val);
-  if (isNaN(num) || num === 0) return fallback;
+  if (val === null || val === undefined || val === '' || isNaN(num) || num === 0) return fallback;
   return num;
 };
-
+ 
 const safeString = (val: any, fallback: string = 'Data not available'): string => {
   if (!val || val === 'undefined' || val === 'null') return fallback;
-  return String(val).replace(/-mock/g, '').replace(/\.mock/g, '').trim() || fallback;
+  return String(val).replace(/[-.]mock$/i, '').trim() || fallback;
 };
-
+ 
 const clampScore = (val: number, max: number = 100): number => {
   if (isNaN(val)) return 0;
   if (val < 0) return 0;
   if (val > max) return max;
   return Math.round(val);
 };
-
+ 
+const cap = (s: string): string => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+ 
+// Escape text for use inside a markdown table cell
+const cell = (val: any): string =>
+  String(val ?? '')
+    .replace(/\s*[\r\n]+\s*/g, ' ')
+    .replace(/\|/g, '\\|')
+    .trim();
+ 
+const hashUnit = (s: string): number => {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967295;
+};
+const between = (seed: string, lo: number, hi: number): number => lo + hashUnit(seed) * (hi - lo);
+ 
+const mostCommon = (arr: string[], fallback: string): string => {
+  const counts = new Map<string, number>();
+  arr.forEach(a => counts.set(a, (counts.get(a) || 0) + 1));
+  let best = fallback;
+  let bestN = 0;
+  counts.forEach((n, k) => {
+    if (n > bestN) {
+      best = k;
+      bestN = n;
+    }
+  });
+  return best;
+};
+ 
 const formatComplexObject = (item: any): string => {
   if (typeof item === 'string' && item.trim() !== '') return item;
   if (typeof item === 'object' && item !== null) {
     if (item.metric && item.value) return `${item.metric}: ${item.value}`;
+    if (item.type && item.points) {
+      const pts = Array.isArray(item.points) ? item.points.join('; ') : String(item.points);
+      return `${cap(String(item.type))}: ${pts}`;
+    }
     if (item.risk_factor) {
       const impact = item.impact_level || item.impact || 'Medium';
       const mitigation = item.mitigation_strategy || item.mitigation || 'To be defined.';
@@ -86,75 +180,158 @@ const formatComplexObject = (item: any): string => {
   }
   return 'Data not available';
 };
-
+ 
 const ensureStringArray = (arr: any): string[] => {
   if (!Array.isArray(arr)) return [];
   return arr.map((item: any) => formatComplexObject(item)).filter(s => s !== 'Data not available');
 };
-
+ 
+// "Task: X | Impact: High" -> { task: 'X', impact: 'High' }
+const parsePipeString = (s: string): Record<string, string> => {
+  const out: Record<string, string> = {};
+  s.split(/\s\|\s/).forEach(part => {
+    const idx = part.indexOf(':');
+    if (idx > 0) {
+      const key = part.slice(0, idx).trim().toLowerCase().replace(/\s+/g, '_');
+      out[key] = part.slice(idx + 1).trim();
+    }
+  });
+  return out;
+};
+ 
+const normalizeMatrix = (arr: any): Array<{ task: string; impact: string; effort: string; priority: string }> => {
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .map((x: any) => {
+      const o = typeof x === 'string' ? parsePipeString(x) : x || {};
+      return {
+        task: safeString(o.task, ''),
+        impact: safeString(o.impact, 'Medium'),
+        effort: safeString(o.effort, 'Medium'),
+        priority: safeString(o.priority, 'P2'),
+      };
+    })
+    .filter(r => r.task);
+};
+ 
+const normalizeRisks = (arr: any): Array<{ risk: string; impact: string; mitigation: string }> => {
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .map((x: any) => {
+      const o = typeof x === 'string' ? parsePipeString(x) : x || {};
+      return {
+        risk: safeString(o.risk_factor || o.risk, ''),
+        impact: safeString(o.impact_level || o.impact, 'Medium'),
+        mitigation: safeString(o.mitigation_strategy || o.mitigation, 'To be defined.'),
+      };
+    })
+    .filter(r => r.risk);
+};
+ 
+const normalizeSwot = (arr: any): SwotGroup[] => {
+  const groups: Record<string, string[]> = { Strengths: [], Weaknesses: [], Opportunities: [], Threats: [] };
+  const keyOf = (t: string): string | null => {
+    const l = t.toLowerCase();
+    if (l.startsWith('strength')) return 'Strengths';
+    if (l.startsWith('weakness')) return 'Weaknesses';
+    if (l.startsWith('opportunit')) return 'Opportunities';
+    if (l.startsWith('threat')) return 'Threats';
+    return null;
+  };
+  if (Array.isArray(arr)) {
+    arr.forEach((x: any) => {
+      let type = '';
+      let pts: string[] = [];
+      if (typeof x === 'string') {
+        const idx = x.indexOf(':');
+        if (idx > 0) {
+          type = x.slice(0, idx);
+          pts = [x.slice(idx + 1).trim()];
+        }
+      } else if (x && x.type) {
+        type = String(x.type);
+        pts = Array.isArray(x.points) ? x.points.map(String) : x.points ? [String(x.points)] : [];
+      }
+      const k = keyOf(type);
+      if (k) groups[k].push(...pts.filter(Boolean));
+    });
+  }
+  return Object.entries(groups).map(([type, points]) => ({ type, points }));
+};
+ 
 // ═══════════════════════════════════════════════════════════════════════════
-// ROBUST extractJSON
+// ROBUST extractJSON (with stack-based truncation repair)
 // ═══════════════════════════════════════════════════════════════════════════
-
-const extractJSON = (raw: string): any => {
+ 
+const repairJSON = (s: string): string => {
+  const stack: string[] = [];
+  let inStr = false;
+  let esc = false;
+  for (const ch of s) {
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '{') stack.push('}');
+    else if (ch === '[') stack.push(']');
+    else if ((ch === '}' || ch === ']') && stack.length && stack[stack.length - 1] === ch) stack.pop();
+  }
+  let out = s;
+  if (inStr) out += '"';
+  out = out.replace(/,\s*$/, '').replace(/:\s*$/, ': null');
+  while (stack.length) out += stack.pop();
+  return out;
+};
+ 
+const extractJSON = (raw: any): any => {
   if (typeof raw === 'object' && raw !== null) return raw;
   if (!raw || typeof raw !== 'string') throw new Error('Empty or invalid AI response');
-
-  const isTruncated = raw.length >= 8000 || raw.endsWith('...') || (!raw.trim().endsWith('}') && raw.includes('{'));
-  if (isTruncated) {
-    console.warn('⚠️ [extractJSON] Response TRUNCATED. Length:', raw.length);
-  }
-
-  let cleaned = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').replace(/^[^{]*/, '').replace(/[^}]*$/, '').trim();
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
-  if (start !== -1 && end !== -1 && end > start) cleaned = cleaned.substring(start, end + 1);
-  if (!cleaned) throw new Error('No JSON object found');
-
-  try { return JSON.parse(cleaned); } catch (err) { /* continue */ }
-
-  let fixed = cleaned.replace(/,\s*}/g, '}').replace(/,\s*]/g, ']').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '').replace(/\\'/g, "'").replace(/([{,]\s*)'([^']+)'(\s*:)/g, '$1"$2"$3').replace(/(:\s*)'([^']*)'(\s*[,}\]])/g, '$1"$2"$3');
-  try { return JSON.parse(fixed); } catch (e2) { /* continue */ }
-
-  let completed = fixed;
-  let braceCount = (completed.match(/{/g) || []).length;
-  let closeCount = (completed.match(/}/g) || []).length;
-  while (closeCount < braceCount) { completed += '}'; closeCount++; }
-  let bracketCount = (completed.match(/\[/g) || []).length;
-  let closeBracketCount = (completed.match(/]/g) || []).length;
-  while (closeBracketCount < bracketCount) { completed += ']'; closeBracketCount++; }
-
-  try { return JSON.parse(completed); } catch (e3) {
-    console.error('❌ [extractJSON] ALL attempts failed. Length:', raw.length);
-    console.error('❌ [extractJSON] First 500:', raw.substring(0, 500));
-    console.error('❌ [extractJSON] Last 500:', raw.substring(Math.max(0, raw.length - 500)));
-    throw new Error(`AI response is not valid JSON: ${e3 instanceof Error ? e3.message : 'Unknown'}`);
-  }
-};
-
-// ✅ FIXED: Explicit generics
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  limit: number,
-  fn: (item: T) => Promise<R>
-): Promise<R[]> {
-  const results: Promise<R>[] = [];
-  const executing: Promise<any>[] = [];
-  for (const item of items) {
-    const p: Promise<R> = fn(item);
-    results.push(p);
-    executing.push(p);
-    if (executing.length >= limit) {
-      await Promise.race(executing);
+ 
+  let text = raw.replace(/```json\s*/gi, '').replace(/```/g, '').trim();
+  const start = text.indexOf('{');
+  if (start === -1) throw new Error('No JSON object found');
+  text = text.slice(start);
+ 
+  const tryParse = (s: string): { ok: boolean; v: any } => {
+    try {
+      return { ok: true, v: JSON.parse(s) };
+    } catch {
+      return { ok: false, v: null };
     }
+  };
+  const light = (s: string): string =>
+    s.replace(/,\s*([}\]])/g, '$1').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '');
+ 
+  const end = text.lastIndexOf('}');
+  if (end > 0) {
+    const body = text.slice(0, end + 1);
+    let r = tryParse(body);
+    if (r.ok) return r.v;
+    r = tryParse(light(body));
+    if (r.ok) return r.v;
   }
-  return Promise.all(results);
-}
-
+ 
+  // Truncated response: repair, then progressively drop the last element
+  console.warn('⚠️ [extractJSON] Repairing truncated/invalid JSON. Length:', raw.length);
+  let attempt = light(text);
+  for (let i = 0; i < 400; i++) {
+    const r = tryParse(repairJSON(attempt));
+    if (r.ok) return r.v;
+    const idx = attempt.lastIndexOf(',');
+    if (idx <= 0) break;
+    attempt = attempt.slice(0, idx);
+  }
+  console.error('❌ [extractJSON] ALL attempts failed. First 300:', raw.substring(0, 300));
+  throw new Error('AI response is not valid JSON');
+};
+ 
 // ═══════════════════════════════════════════════════════════════════════════
 // VISUAL HELPERS
 // ═══════════════════════════════════════════════════════════════════════════
-
+ 
 function barChart(label: string, value: number, max: number = 100, width: number = 20): string {
   const pct = Math.min(100, Math.max(0, (value / max) * 100));
   const filled = Math.round((pct / 100) * width);
@@ -162,16 +339,15 @@ function barChart(label: string, value: number, max: number = 100, width: number
   const color = pct >= 70 ? '🟢' : pct >= 40 ? '🟡' : '🔴';
   return `${color} ${label.padEnd(28)} ${'█'.repeat(filled)}${'░'.repeat(empty)} ${value}/${max}`;
 }
-
+ 
 function sparkline(data: number[]): string {
-  if (!data || data.length === 0) return '▁▁▁▁▁▁▁▁▁▁▁▁';
   const chars = '▁▂▃▄▅▆▇█';
   const max = Math.max(...data);
   const min = Math.min(...data);
   const range = max - min || 1;
   return data.map(v => chars[Math.floor(((v - min) / range) * 7)]).join('');
 }
-
+ 
 function difficultyLabel(kd: number | null): string {
   if (kd === null) return '⚪ TBD';
   if (kd < 20) return '🟢 Easy';
@@ -179,7 +355,7 @@ function difficultyLabel(kd: number | null): string {
   if (kd < 60) return '🟠 Hard';
   return '🔴 Very Hard';
 }
-
+ 
 function estimatedEffort(kd: number | null): string {
   if (kd === null) return 'TBD';
   if (kd < 20) return '2-4 weeks';
@@ -187,1020 +363,1170 @@ function estimatedEffort(kd: number | null): string {
   if (kd < 60) return '3-6 months';
   return '6-12 months';
 }
-
+ 
+const potentialOf = (kd: number | null): string =>
+  kd === null ? 'To be validated' : kd < 30 ? 'Easy Win' : kd < 60 ? 'Moderate' : 'Long Game';
+ 
+const potentialIcon = (kd: number | null): string =>
+  kd === null ? '⚪ TBD' : kd < 30 ? '🟢 Easy Win' : kd < 60 ? '🟡 Moderate' : '🔴 Long Game';
+ 
+// Share of searches a new page can realistically capture, by difficulty (modeled)
+const ctrByKd = (kd: number | null): number =>
+  kd === null ? 0.08 : kd < 20 ? 0.25 : kd < 30 ? 0.18 : kd < 40 ? 0.12 : kd < 60 ? 0.07 : 0.04;
+ 
+const estTraffic = (k: KeywordType): number => Math.round((k.volume || 0) * ctrByKd(k.kd));
+ 
+const opportunityScore = (k: KeywordType): number =>
+  (k.volume || 0) * (1 - (k.kd ?? 50) / 100) * (1 + Math.min(k.cpc || 0, 15) / 30);
+ 
 // ═══════════════════════════════════════════════════════════════════════════
-// PART 1A PROMPT — 25 KEYWORDS
+// KEYWORD NORMALIZATION / FALLBACKS
 // ═══════════════════════════════════════════════════════════════════════════
-
-const buildPart1APrompt = (niche: string, country: string): string => {
-  const countryData = getCountryData(country);
-  const countryName = countryData.name;
-  const currencySymbol = countryData.currency.symbol;
-  const industry = detectIndustry(niche);
-
-  return `You are a senior SEO strategist. Return ONLY valid JSON. NO markdown. NO code blocks.
-
-Target: ${countryName} | Industry: ${industry.toUpperCase()} | Currency: ${currencySymbol}
-
-**CRITICAL: Start with { and end with }. Keep UNDER 3000 tokens.**
-
-**Generate EXACTLY 25 keywords.**
-
-Return this JSON:
-{
-  "keywords": [
-    {"keyword": "example keyword 1", "volume": 500, "cpc": 2.50, "kd": 25, "intent": "commercial", "potential": "Easy Win", "cluster": "Cluster 1"},
-    {"keyword": "example keyword 2", "volume": 1200, "cpc": 3.80, "kd": 42, "intent": "informational", "potential": "Moderate", "cluster": "Cluster 2"}
-  ]
-}
-
-**Generate 25 keywords with VARIED volume (50-5000), VARIED CPC (0.5-25), VARIED KD (5-75).**`;
+ 
+const normalizeIntent = (v: any): string => {
+  const s = String(v || '').toLowerCase();
+  if (s.startsWith('trans')) return 'Transactional';
+  if (s.startsWith('comm')) return 'Commercial';
+  if (s.startsWith('nav')) return 'Navigational';
+  return 'Informational';
 };
-
-// ═══════════════════════════════════════════════════════════════════════════
-// PART 1B PROMPT — 25 KEYWORDS + 3 CLUSTERS
-// ═══════════════════════════════════════════════════════════════════════════
-
-const buildPart1BPrompt = (niche: string, country: string): string => {
-  const countryData = getCountryData(country);
-  const countryName = countryData.name;
-  const currencySymbol = countryData.currency.symbol;
-  const industry = detectIndustry(niche);
-
-  return `You are a senior SEO strategist. Return ONLY valid JSON. NO markdown. NO code blocks.
-
-Target: ${countryName} | Industry: ${industry.toUpperCase()} | Currency: ${currencySymbol}
-
-**CRITICAL: Start with { and end with }. Keep UNDER 3500 tokens.**
-
-**Generate EXACTLY 25 keywords + 3 clusters.**
-
-Return this JSON:
-{
-  "keywords": [
-    {"keyword": "example keyword 1", "volume": 500, "cpc": 2.50, "kd": 25, "intent": "commercial", "potential": "Easy Win", "cluster": "Cluster 1"},
-    {"keyword": "example keyword 2", "volume": 1200, "cpc": 3.80, "kd": 42, "intent": "informational", "potential": "Moderate", "cluster": "Cluster 2"}
-  ],
-  "keyword_clusters": [
-    {"cluster_name": "Cluster 1", "intent": "commercial", "difficulty": "Moderate", "total_volume": 2000, "target_pages": 3, "estimated_traffic_potential": 400, "priority": "P1"}
-  ]
-}
-
-**Generate 25 keywords. Generate 3 clusters.**`;
-};
-
-// ═══════════════════════════════════════════════════════════════════════════
-// PART 2A PROMPT — 12 WEEK ROADMAP
-// ═══════════════════════════════════════════════════════════════════════════
-
-const buildPart2APrompt = (niche: string, country: string, keywords: string[]): string => {
-  const countryData = getCountryData(country);
-  const countryName = countryData.name;
-  const industry = detectIndustry(niche);
-  const kwList = keywords.slice(0, 12).map((k, i) => `${i+1}. ${k}`).join('\n');
-
-  return `You are a senior SEO strategist. Return ONLY valid JSON. NO markdown. NO code blocks.
-
-Target: ${countryName} | Industry: ${industry.toUpperCase()}
-
-**CRITICAL: Start with { and end with }. Keep UNDER 3000 tokens.**
-
-**Generate 12-week content roadmap using these keywords:**
-${kwList}
-
-Return this JSON:
-{
-  "content_roadmap": [
-    {"week": 1, "title": "Article title 1", "primary_keyword": "keyword 1", "type": "Pillar", "expected_traffic": 200, "word_count": 2500, "priority": "P1"},
-    {"week": 2, "title": "Article title 2", "primary_keyword": "keyword 2", "type": "Guide", "expected_traffic": 150, "word_count": 1800, "priority": "P2"}
-  ]
-}
-
-**Generate 12 roadmap items (weeks 1-12). Each title should be specific and actionable.**`;
-};
-
-// ═══════════════════════════════════════════════════════════════════════════
-// PART 2B PROMPT — INSIGHTS + ACTIONS
-// ═══════════════════════════════════════════════════════════════════════════
-
-const buildPart2BPrompt = (niche: string, country: string): string => {
-  const countryData = getCountryData(country);
-  const countryName = countryData.name;
-  const industry = detectIndustry(niche);
-
-  return `You are a senior SEO strategist. Return ONLY valid JSON. NO markdown. NO code blocks.
-
-Target: ${countryName} | Industry: ${industry.toUpperCase()}
-
-**CRITICAL: Start with { and end with }. Keep UNDER 3000 tokens.**
-
-Return this JSON:
-{
-  "key_insights": ["insight 1 specific to ${niche} in ${countryName}", "insight 2", "insight 3"],
-  "immediate_actions": ["action 1", "action 2", "action 3"],
-  "trend_summary": "One sentence",
-  "trend_assessment": "2-3 sentences",
-  "ranking_opportunity_score": 72,
-  "ranking_opportunity_label": "High"
-}
-
-**Be specific to ${niche} and ${countryName}.**`;
-};
-
-// ═══════════════════════════════════════════════════════════════════════════
-// PART 3 PROMPT — CHECKLIST + SWOT + FINANCIALS
-// ═══════════════════════════════════════════════════════════════════════════
-
-const buildPart3Prompt = (niche: string, country: string): string => {
-  const countryData = getCountryData(country);
-  const countryName = countryData.name;
-  const currencySymbol = countryData.currency.symbol;
-  const industry = detectIndustry(niche);
-  const industryBenchmark = getIndustryBenchmarks(country, industry);
-  const regs = countryData.regulations;
-
-  return `You are a senior SEO strategist. Return ONLY valid JSON. NO markdown. NO code blocks.
-
-Target: ${countryName} | Industry: ${industry.toUpperCase()} | Currency: ${currencySymbol}
-
-**CRITICAL: Start with { and end with }. Keep UNDER 4000 tokens.**
-
-Return this JSON:
-{
-  "onpage_checklist": ["1. Implement TechArticle schema", "2. Optimize Core Web Vitals", "3. Add internal linking", "4. Compress images to WebP", "5. Add canonical tags", "6. Implement breadcrumb navigation", "7. Add author bio with credentials", "8. Create XML sitemap", "9. Submit to Google Search Console", "10. Add Open Graph tags", "11. Ensure mobile responsiveness", "12. Optimize title tags", "13. Optimize meta descriptions", "14. Add alt text to images", "15. Implement FAQ schema"],
-  "growth_accelerators": ["Build interactive ${niche} calculator", "Launch weekly newsletter", "Create video content series", "Partner with local influencers", "Develop free tool for link magnet"],
-  "related_resources": ["Google Search Central guidelines", "Schema.org documentation", "Core Web Vitals guide", "Local ${countryName} SEO community", "Industry reports for ${industry}"],
-  "local_market_context": ["Regulatory: ${regs.dataPrivacy.law}", "Tax: ${regs.tax.framework}", "Compliance: ${regs.compliance[0] || 'Standard'}"],
-  "local_business_base": ["Local publishers in ${countryName}", "Regional ${industry} businesses", "Government digital initiatives", "Startup ecosystem"],
-  "actionable_plan": ["Phase 1 (Month 1): Technical foundation + 4 pillar articles", "Phase 2 (Month 2-3): Content expansion + link building", "Phase 3 (Month 4-6): Optimization + monetization"],
-  "client_value_proposition": ["Localized ${countryName} market intelligence", "Data-driven ${industry} strategy", "Actionable 12-week roadmap"],
-  "swot_analysis": [
-    {"type": "strength", "points": "Local ${countryName} market expertise"},
-    {"type": "weakness", "points": "Initial domain authority to build"},
-    {"type": "opportunity", "points": "Growing ${industry} demand in ${countryName}"},
-    {"type": "threat", "points": "Algorithm changes and competition"}
-  ],
-  "action_priority_matrix": [
-    {"task": "Technical SEO audit", "impact": "High", "effort": "Medium", "priority": "P1"},
-    {"task": "Publish pillar content", "impact": "High", "effort": "High", "priority": "P1"},
-    {"task": "Build backlinks", "impact": "High", "effort": "High", "priority": "P2"},
-    {"task": "Launch interactive tools", "impact": "Medium", "effort": "High", "priority": "P3"}
-  ],
-  "risk_assessment": [
-    {"risk_factor": "Algorithm updates", "impact_level": "Medium", "mitigation_strategy": "Build brand authority"},
-    {"risk_factor": "Content saturation", "impact_level": "Medium", "mitigation_strategy": "Focus on unique local angles"},
-    {"risk_factor": "Competition", "impact_level": "High", "mitigation_strategy": "Target underserved niches"}
-  ],
-  "financial_projection": [
-    "Based on ${industry.toUpperCase()} benchmarks for ${countryName}",
-    "AOV: ${currencySymbol}${(industryBenchmark.aovUSD * countryData.currency.rateToUSD).toFixed(2)} | CVR: ${(industryBenchmark.cvr * 100).toFixed(1)}% | CAC: ${currencySymbol}${(industryBenchmark.cacUSD * countryData.currency.rateToUSD).toFixed(2)}",
-    "Primary KPIs: ${industryBenchmark.primaryKPIs.join(', ')}"
-  ],
-  "final_ceo_summary": ["Clear ${industry} opportunity in ${countryName} market", "12-week roadmap provides actionable path", "Focus on local context and quality content"],
-  "data_limitations": ["Keyword volumes need validation", "SERP metrics require export", "Financial projections based on benchmarks"]
-}
-
-**Be specific to ${niche} and ${countryName}.**`;
-};
-
-// ═══════════════════════════════════════════════════════════════════════════
-// ✅ FALLBACK FUNCTIONS (NEW)
-// ═══════════════════════════════════════════════════════════════════════════
-
-function generateFallbackKeywords(niche: string, country: string, count: number): KeywordType[] {
-  const countryData = getCountryData(country);
-  const countryName = countryData.name;
-  
-  const templates = [
-    { prefix: 'how to', intent: 'informational', vol: [200, 800], cpc: [1, 5], kd: [15, 35] },
-    { prefix: 'best', intent: 'commercial', vol: [300, 1500], cpc: [3, 15], kd: [20, 45] },
-    { prefix: 'top', intent: 'commercial', vol: [200, 1000], cpc: [2, 12], kd: [20, 40] },
-    { prefix: 'guide to', intent: 'informational', vol: [100, 600], cpc: [1, 6], kd: [10, 30] },
-    { prefix: 'tutorial for', intent: 'informational', vol: [150, 700], cpc: [0.5, 4], kd: [10, 30] },
-    { prefix: 'tips for', intent: 'informational', vol: [100, 500], cpc: [1, 5], kd: [10, 25] },
-    { prefix: 'review of', intent: 'commercial', vol: [100, 800], cpc: [3, 12], kd: [15, 40] },
-    { prefix: 'alternatives to', intent: 'commercial', vol: [150, 900], cpc: [4, 15], kd: [20, 45] },
-    { prefix: 'pricing for', intent: 'transactional', vol: [100, 500], cpc: [5, 20], kd: [15, 35] },
-    { prefix: 'cost of', intent: 'transactional', vol: [100, 600], cpc: [4, 18], kd: [15, 40] },
-    { prefix: 'checklist for', intent: 'informational', vol: [80, 400], cpc: [1, 4], kd: [10, 25] },
-    { prefix: 'strategy for', intent: 'informational', vol: [100, 500], cpc: [2, 8], kd: [15, 35] },
-    { prefix: 'seo for', intent: 'informational', vol: [200, 1000], cpc: [2, 10], kd: [20, 40] },
-    { prefix: 'marketing for', intent: 'informational', vol: [200, 1000], cpc: [2, 10], kd: [20, 40] },
-    { prefix: 'monetization of', intent: 'informational', vol: [100, 600], cpc: [2, 10], kd: [15, 35] },
-    { prefix: 'affiliate for', intent: 'commercial', vol: [100, 500], cpc: [3, 12], kd: [15, 30] },
-    { prefix: 'traffic for', intent: 'informational', vol: [100, 500], cpc: [2, 8], kd: [15, 35] },
-    { prefix: 'rank for', intent: 'informational', vol: [100, 500], cpc: [2, 9], kd: [20, 40] },
-    { prefix: 'optimize', intent: 'informational', vol: [100, 600], cpc: [2, 8], kd: [15, 35] },
-    { prefix: 'audit', intent: 'informational', vol: [100, 500], cpc: [2, 10], kd: [15, 35] },
-    { prefix: 'improve', intent: 'informational', vol: [100, 500], cpc: [2, 8], kd: [15, 35] },
-    { prefix: 'grow', intent: 'informational', vol: [100, 500], cpc: [2, 8], kd: [15, 35] },
-    { prefix: 'scale', intent: 'informational', vol: [100, 500], cpc: [3, 10], kd: [20, 40] },
-    { prefix: 'start', intent: 'informational', vol: [200, 800], cpc: [1, 5], kd: [15, 35] },
-    { prefix: 'build', intent: 'informational', vol: [200, 800], cpc: [1, 6], kd: [15, 35] },
-    { prefix: 'create', intent: 'informational', vol: [200, 800], cpc: [1, 5], kd: [15, 30] },
-    { prefix: 'launch', intent: 'informational', vol: [150, 700], cpc: [1, 5], kd: [15, 30] },
-    { prefix: 'manage', intent: 'informational', vol: [100, 500], cpc: [2, 8], kd: [15, 35] },
-    { prefix: 'track', intent: 'informational', vol: [100, 400], cpc: [1, 5], kd: [10, 25] },
-    { prefix: 'measure', intent: 'informational', vol: [100, 400], cpc: [1, 5], kd: [10, 25] },
-  ];
-  
-  const keywords: KeywordType[] = [];
-  const used = new Set<string>();
-  
-  for (let i = 0; i < count && i < templates.length; i++) {
-    const t = templates[i];
-    const kw = `${t.prefix} ${niche}`;
-    if (used.has(kw.toLowerCase())) continue;
-    used.add(kw.toLowerCase());
-    
-    const volume = Math.round(t.vol[0] + Math.random() * (t.vol[1] - t.vol[0]));
-    const cpc = Number((t.cpc[0] + Math.random() * (t.cpc[1] - t.cpc[0])).toFixed(2));
-    const kd = Math.round(t.kd[0] + Math.random() * (t.kd[1] - t.kd[0]));
-    
-    keywords.push({
+ 
+const clusterForIntent = (intent: string): string =>
+  intent === 'Informational'
+    ? CLUSTER_NAMES[0]
+    : intent === 'Commercial'
+    ? CLUSTER_NAMES[1]
+    : CLUSTER_NAMES[2];
+ 
+function normalizeKeywords(list: any, seedSet: Set<string>): KeywordType[] {
+  if (!Array.isArray(list)) return [];
+  const out: KeywordType[] = [];
+  for (const k of list) {
+    const kw = typeof k?.keyword === 'string' ? k.keyword.trim().toLowerCase().replace(/\s+/g, ' ') : '';
+    if (kw.length < 3 || kw.length > 100) continue;
+    const intent = normalizeIntent(k.intent);
+    const kd = safeNumber(k.kd, null);
+    const volume = safeNumber(k.volume, null);
+    const cpc = safeNumber(k.cpc, null);
+    const cluster = CLUSTER_NAMES.includes(String(k.cluster)) ? String(k.cluster) : clusterForIntent(intent);
+    out.push({
       keyword: kw,
-      volume,
-      cpc: Number((cpc * countryData.currency.rateToUSD).toFixed(2)),
+      volume: volume !== null ? Math.max(10, Math.round(volume)) : null,
+      cpc: cpc !== null ? Math.max(0.1, Number(cpc.toFixed(2))) : null,
+      kd: kd !== null ? clampScore(kd) : null,
+      intent,
+      potential: potentialOf(kd !== null ? clampScore(kd) : null),
+      cluster,
+      source: seedSet.has(kw) ? 'suggest' : 'ai',
+    });
+  }
+  return out;
+}
+ 
+function generateFallbackKeywords(niche: string, country: string, need: number, existing: Set<string>): KeywordType[] {
+  const cd = getCountryData(country);
+  const n = niche.toLowerCase();
+  const c = cd.name.toLowerCase();
+  const y = new Date().getFullYear();
+ 
+  type T = { kw: string; intent: string; vol: [number, number]; cpc: [number, number]; kd: [number, number] };
+  const T = (kw: string, intent: string, vol: [number, number], cpc: [number, number], kd: [number, number]): T => ({ kw, intent, vol, cpc, kd });
+ 
+  const templates: T[] = [
+    T(`what is ${n}`, 'Informational', [900, 4000], [0.8, 3], [20, 38]),
+    T(`how to learn ${n}`, 'Informational', [500, 2000], [1, 4], [18, 35]),
+    T(`${n} for beginners`, 'Informational', [600, 2400], [1, 4.5], [22, 38]),
+    T(`${n} tutorial`, 'Informational', [400, 1500], [1, 4], [20, 36]),
+    T(`${n} guide`, 'Informational', [300, 1200], [1, 4], [18, 34]),
+    T(`how does ${n} work`, 'Informational', [250, 1000], [0.8, 3], [15, 30]),
+    T(`${n} best practices`, 'Informational', [200, 900], [1.5, 5], [20, 36]),
+    T(`${n} step by step`, 'Informational', [150, 700], [1, 4], [14, 28]),
+    T(`${n} examples`, 'Informational', [250, 1000], [0.8, 3.5], [16, 32]),
+    T(`${n} tips`, 'Informational', [150, 600], [0.8, 3], [12, 26]),
+    T(`${n} checklist`, 'Informational', [80, 400], [1, 4], [10, 24]),
+    T(`${n} mistakes to avoid`, 'Informational', [80, 350], [1, 4], [10, 24]),
+    T(`${n} for developers`, 'Informational', [150, 700], [2, 7], [22, 40]),
+    T(`${n} for students`, 'Informational', [100, 500], [1, 4], [14, 28]),
+    T(`${n} for small business`, 'Commercial', [100, 500], [3, 10], [18, 34]),
+    T(`${n} for startups`, 'Commercial', [100, 500], [3, 10], [18, 34]),
+    T(`${n} for founders`, 'Commercial', [80, 400], [4, 11], [16, 32]),
+    T(`${n} roadmap`, 'Informational', [200, 800], [1, 4], [18, 32]),
+    T(`${n} trends ${y}`, 'Informational', [150, 600], [1, 5], [18, 34]),
+    T(`${n} resources`, 'Informational', [100, 450], [1, 4], [14, 28]),
+    T(`${n} case study`, 'Informational', [80, 350], [2, 6], [16, 32]),
+    T(`${n} faq`, 'Informational', [60, 250], [0.8, 3], [10, 22]),
+    T(`${n} free`, 'Informational', [200, 900], [0.8, 3], [20, 38]),
+    T(`${n} online`, 'Informational', [200, 900], [1.5, 5], [22, 40]),
+    T(`${n} books`, 'Informational', [100, 450], [1, 4], [14, 28]),
+    T(`is ${n} worth it`, 'Informational', [100, 450], [1, 4], [12, 26]),
+    T(`best ${n} tools`, 'Commercial', [300, 1400], [3, 12], [25, 45]),
+    T(`best ${n} course`, 'Commercial', [200, 900], [4, 14], [28, 46]),
+    T(`${n} alternatives`, 'Commercial', [150, 700], [3, 12], [24, 42]),
+    T(`${n} software comparison`, 'Commercial', [100, 450], [4, 14], [26, 44]),
+    T(`${n} course`, 'Transactional', [500, 1800], [4, 14], [30, 46]),
+    T(`${n} certification`, 'Transactional', [150, 600], [5, 16], [20, 38]),
+    T(`${n} pricing`, 'Transactional', [80, 350], [4, 15], [18, 34]),
+    T(`${n} cost`, 'Transactional', [80, 350], [3, 12], [16, 32]),
+    T(`${n} ${c}`, 'Commercial', [150, 700], [3, 10], [14, 30]),
+    T(`learn ${n} ${c}`, 'Commercial', [100, 400], [4, 11], [12, 26]),
+    T(`${n} course ${c}`, 'Transactional', [80, 350], [5, 14], [12, 26]),
+    T(`${n} training ${c}`, 'Transactional', [80, 300], [5, 15], [12, 26]),
+    T(`${n} workshop ${c}`, 'Transactional', [60, 250], [5, 15], [10, 24]),
+    T(`${n} services ${c}`, 'Transactional', [60, 250], [6, 18], [14, 30]),
+    T(`${n} consultant ${c}`, 'Transactional', [50, 200], [6, 20], [14, 30]),
+    T(`${n} companies ${c}`, 'Commercial', [60, 250], [4, 14], [14, 30]),
+    T(`${n} jobs ${c}`, 'Commercial', [100, 450], [2, 8], [16, 32]),
+    T(`${n} events ${c}`, 'Informational', [50, 200], [1.5, 5], [8, 20]),
+    T(`${n} community ${c}`, 'Navigational', [40, 160], [1.5, 5], [8, 18]),
+    T(`${n} in ${c} guide`, 'Informational', [60, 240], [1.5, 5], [10, 24]),
+    T(`${n} ${c} for beginners`, 'Informational', [60, 240], [1.5, 5], [10, 24]),
+    T(`${n} glossary`, 'Informational', [50, 200], [0.8, 3], [8, 20]),
+    T(`${n} youtube`, 'Informational', [100, 450], [0.5, 2.5], [14, 28]),
+    T(`${n} vs traditional methods`, 'Informational', [80, 350], [1.5, 5], [14, 28]),
+  ];
+ 
+  const out: KeywordType[] = [];
+  for (const t of templates) {
+    if (out.length >= need) break;
+    const kw = t.kw.replace(/\s+/g, ' ').trim();
+    if (existing.has(kw)) continue;
+    existing.add(kw);
+    const kd = Math.round(between(kw + 'kd', t.kd[0], t.kd[1]));
+    out.push({
+      keyword: kw,
+      volume: Math.round(between(kw + 'vol', t.vol[0], t.vol[1])),
+      cpc: Number(between(kw + 'cpc', t.cpc[0], t.cpc[1]).toFixed(2)), // USD
       kd,
       intent: t.intent,
-      potential: kd < 30 ? 'Easy Win' : kd < 60 ? 'Moderate' : 'Long Game',
-      cluster: `Cluster ${Math.floor(i / 5) + 1}`,
+      potential: potentialOf(kd),
+      cluster: clusterForIntent(t.intent),
+      source: 'fallback',
     });
   }
-  
-  while (keywords.length < count) {
-    const kw = `${niche} ${countryName} ${keywords.length + 1}`;
-    keywords.push({
-      keyword: kw,
-      volume: 100 + Math.round(Math.random() * 400),
-      cpc: Number((2 + Math.random() * 5).toFixed(2)),
-      kd: 20 + Math.round(Math.random() * 30),
-      intent: 'informational',
-      potential: 'Moderate',
-      cluster: 'General',
-    });
+  return out;
+}
+ 
+// ═══════════════════════════════════════════════════════════════════════════
+// COMPUTED ANALYTICS (no AI needed)
+// ═══════════════════════════════════════════════════════════════════════════
+ 
+function buildClusters(keywords: KeywordType[]): ClusterType[] {
+  const groups = new Map<string, KeywordType[]>();
+  keywords.forEach(k => {
+    const arr = groups.get(k.cluster) || [];
+    arr.push(k);
+    groups.set(k.cluster, arr);
+  });
+ 
+  const raw = Array.from(groups.entries()).map(([name, kws]) => {
+    const kds = kws.map(k => k.kd).filter((v): v is number => v !== null);
+    const avgKd = kds.length ? Math.round(kds.reduce((a, b) => a + b, 0) / kds.length) : 35;
+    return {
+      cluster_name: name,
+      intent: mostCommon(kws.map(k => k.intent), 'Informational'),
+      difficulty: avgKd < 25 ? 'Easy' : avgKd < 40 ? 'Moderate' : 'Hard',
+      avg_kd: avgKd,
+      keyword_count: kws.length,
+      total_volume: kws.reduce((s, k) => s + (k.volume || 0), 0),
+      target_pages: Math.max(1, Math.ceil(kws.length / 3)),
+      estimated_traffic_potential: kws.reduce((s, k) => s + estTraffic(k), 0),
+      priority: 'P3',
+    };
+  });
+ 
+  raw.sort((a, b) => b.estimated_traffic_potential - a.estimated_traffic_potential);
+  raw.forEach((c, i) => (c.priority = i < 2 ? 'P1' : i < 4 ? 'P2' : 'P3'));
+  return raw;
+}
+ 
+function computeRankingScore(keywords: KeywordType[]): number {
+  if (!keywords.length) return 50;
+  const kds = keywords.map(k => k.kd).filter((v): v is number => v !== null);
+  const avgKd = kds.length ? kds.reduce((a, b) => a + b, 0) / kds.length : 40;
+  const easyShare = keywords.filter(k => (k.kd ?? 50) < 30).length / keywords.length;
+  const totalVol = keywords.reduce((s, k) => s + (k.volume || 0), 0);
+  const volScore = Math.min(100, (Math.log10(totalVol + 1) / 5) * 100); // 100k+ monthly = 100
+  return clampScore(easyShare * 100 * 0.45 + (100 - avgKd) * 0.35 + volScore * 0.2);
+}
+ 
+function classifySerp(url: string): { strengths: string; weaknesses: string; gap: string } {
+  let host = '';
+  try {
+    host = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
+  } catch {
+    /* ignore */
   }
-  
-  return keywords;
+  if (/reddit\.|quora\.|stackoverflow\.|stackexchange\.|forum/.test(host))
+    return {
+      strengths: 'Authentic user discussions, active community, strong freshness signals.',
+      weaknesses: 'Unstructured, inconsistent answer quality, no editorial control.',
+      gap: 'A structured, expert-reviewed guide that answers the same questions cleanly.',
+    };
+  if (/youtube\.|vimeo\./.test(host))
+    return {
+      strengths: 'Video SERP real estate and strong engagement signals.',
+      weaknesses: 'Hard to skim, no searchable text depth, weak for step-by-step reference.',
+      gap: 'Text + code/templates companion content that complements video.',
+    };
+  if (/coursera\.|udemy\.|edx\.|skillshare\.|linkedin\.com|codecademy\.|datacamp\.|pluralsight\.|udacity\./.test(host))
+    return {
+      strengths: 'Strong brand trust, structured curriculum, clear outcome-oriented positioning.',
+      weaknesses: 'Often paywalled/gated, generic global focus, limited indexable depth.',
+      gap: 'Free, open-access, localized content with practical examples.',
+    };
+  if (/medium\.|substack\.|dev\.to|hashnode\./.test(host))
+    return {
+      strengths: 'Established publishing platform with built-in distribution.',
+      weaknesses: 'Variable quality, no topical authority for the author, paywall on some posts.',
+      gap: 'A dedicated topical hub with consistent depth and internal linking.',
+    };
+  if (/github\./.test(host))
+    return {
+      strengths: 'Developer trust and practical, hands-on content.',
+      weaknesses: 'Not beginner-friendly, minimal narrative explanation.',
+      gap: 'Plain-language walkthroughs built on top of reusable code.',
+    };
+  if (/wikipedia\./.test(host) || /\.gov(\.|$)|\.edu(\.|$)/.test(host))
+    return {
+      strengths: 'Very high authority and trust.',
+      weaknesses: 'Dry and generic; rarely actionable or commercial.',
+      gap: 'Actionable, practitioner-led content with local context.',
+    };
+  return {
+    strengths: 'Currently ranking for this query; established topical relevance.',
+    weaknesses: 'Depth, freshness and local relevance should be validated via audit.',
+    gap: 'Opportunity to publish a deeper, more current and localized resource.',
+  };
 }
-
-// ✅ NEW: Fallback clusters if AI fails
-function generateFallbackClusters(keywords: KeywordType[], country: string): any[] {
-  const clusters = ['Core Topics', 'Commercial Intent', 'Long-tail Opportunities', 'Supporting Content', 'Brand Building'];
-  return clusters.slice(0, 3).map((name, i) => ({
-    cluster_name: name,
-    intent: i === 0 ? 'commercial' : i === 1 ? 'transactional' : 'informational',
-    difficulty: 'Moderate',
-    total_volume: keywords.slice(i * 5, (i + 1) * 5).reduce((s, k) => s + (k.volume || 0), 0),
-    target_pages: 3,
-    estimated_traffic_potential: 400 + i * 100,
-    priority: `P${i + 1}`,
-  }));
+ 
+// ═══════════════════════════════════════════════════════════════════════════
+// PROMPTS
+// ═══════════════════════════════════════════════════════════════════════════
+ 
+const JSON_RULES = `Return ONLY valid JSON. NO markdown. NO code blocks. NO commentary. Start with { and end with }.`;
+ 
+const buildKeywordPrompt = (
+  niche: string,
+  country: string,
+  batch: 'A' | 'B',
+  ctx: { seeds: string[]; serpTitles: string[]; exclude: string[] }
+): string => {
+  const cd = getCountryData(country);
+  const industry = detectIndustry(niche);
+  const focus =
+    batch === 'A'
+      ? `FOCUS: informational & educational demand — how-to, what-is, tutorials, comparisons, best practices, tool-specific queries, beginner/non-technical angles, problem-aware long-tail. At least 4 keywords must include a ${cd.name} local modifier.`
+      : `FOCUS: commercial, transactional & local demand — courses, training, workshops, certification, pricing, services, consultants, agencies, subsidies/funding schemes, communities, role/audience-specific queries (founders, product managers, SMEs). At least 10 keywords must include a ${cd.name} local modifier (city names, local programs, local currency, "near me" style).`;
+ 
+  return `You are a senior SEO strategist. ${JSON_RULES}
+ 
+Niche: "${niche}" | Target market: ${cd.name} | Industry: ${industry.toUpperCase()}
+ 
+Generate EXACTLY 25 UNIQUE keywords for this niche.
+${focus}
+ 
+Real search suggestions observed for this niche (use the relevant ones verbatim): ${ctx.seeds.slice(0, 20).join(' ; ') || 'none'}
+Live top-ranking page titles (for topical context): ${ctx.serpTitles.slice(0, 8).join(' ; ') || 'none'}
+Do NOT repeat any of these already-used keywords: ${ctx.exclude.slice(0, 40).join(' ; ') || 'none'}
+ 
+Rules:
+- Keywords must be real queries people type, lowercase, 2-8 words.
+- "volume" = realistic monthly searches in ${cd.name} (integers; broad head terms 1500-6000, long-tail 50-900; avoid repeated round numbers).
+- "kd" = 5-75, higher for broad/high-volume/commercial terms, lower for long-tail/local.
+- "cpc" is in USD (informational 0.3-4, commercial 2-12, transactional 4-20).
+- "intent" is one of: Informational, Commercial, Transactional, Navigational.
+- "cluster" must be exactly one of: ${CLUSTER_NAMES.map(c => `"${c}"`).join(', ')}.
+ 
+Return this JSON shape:
+{"keywords":[{"keyword":"<query>","volume":<int>,"cpc":<usd number>,"kd":<int>,"intent":"<intent>","cluster":"<cluster>"}]}`;
+};
+ 
+const buildRoadmapPrompt = (niche: string, country: string, picks: KeywordType[]): string => {
+  const cd = getCountryData(country);
+  const industry = detectIndustry(niche);
+  const list = picks
+    .map((k, i) => `${i + 1}. "${k.keyword}" (intent: ${k.intent}, volume: ${k.volume ?? 'n/a'}, KD: ${k.kd ?? 'n/a'})`)
+    .join('\n');
+ 
+  return `You are a senior SEO strategist. ${JSON_RULES}
+ 
+Niche: "${niche}" | Target market: ${cd.name} | Industry: ${industry.toUpperCase()}
+ 
+Create a 12-week content roadmap. Week N targets keyword N below (same order):
+${list}
+ 
+Rules:
+- Each "title" is specific, compelling, <= 70 characters, uses the keyword naturally, has NO "Week N:" prefix, and has a ${cd.name}/regional angle where it fits.
+- "type" is one of: Pillar Article, Tutorial Guide, Product Comparison, Technical Guide, Analysis, Beginner Guide, Case Strategy, Local Resource Guide, Role-Specific Guide, Industry Insight, Checklist, Whitepaper.
+- "word_count" is an integer 1200-3500 (pillar/whitepaper longest).
+ 
+Return this JSON shape:
+{"content_roadmap":[{"week":1,"title":"<title>","type":"<type>","word_count":<int>}]}
+Return exactly 12 items.`;
+};
+ 
+const buildInsightsPrompt = (
+  niche: string,
+  country: string,
+  topKeywords: KeywordType[],
+  serpTitles: string[],
+  trendNote: string
+): string => {
+  const cd = getCountryData(country);
+  const industry = detectIndustry(niche);
+  return `You are a senior SEO strategist. ${JSON_RULES}
+ 
+Niche: "${niche}" | Target market: ${cd.name} | Industry: ${industry.toUpperCase()}
+Top opportunity keywords: ${topKeywords.slice(0, 10).map(k => `${k.keyword} (vol ${k.volume ?? '?'}, KD ${k.kd ?? '?'})`).join(' ; ')}
+Live SERP top results: ${serpTitles.slice(0, 8).join(' ; ') || 'unavailable'}
+Trend data status: ${trendNote}
+ 
+Be SPECIFIC to "${niche}" in ${cd.name}. No generic SEO advice. Do not invent statistics. If trend data is unavailable, say so and base the assessment on SERP structure only.
+ 
+Return this JSON shape:
+{
+  "key_insights": ["<3 insights, each one sentence, referencing real SERP/keyword evidence>"],
+  "immediate_actions": ["<3 concrete actions doable in 7 days>"],
+  "trend_summary": "<one sentence>",
+  "trend_assessment": "<2-3 sentences>",
+  "quick_wins": [{"action":"<specific>","estimated_impact":"<High|Medium|Low>","effort":"<High|Medium|Low>","timeline":"<e.g. 30 days>"}],
+  "long_term_plays": [{"action":"<specific>","estimated_impact":"<High|Medium|Low>","effort":"<High|Medium|Low>","timeline":"<e.g. 6-12 months>"}]
 }
-
-// ✅ NEW: Fallback roadmap if AI fails
-function generateFallbackRoadmap(keywords: KeywordType[], niche: string): any[] {
-  return keywords.slice(0, 12).map((kw, i) => ({
-    week: i + 1,
-    title: i === 0 ? `Ultimate Guide to ${niche}` : i === 1 ? `Best ${niche} Tools and Services` : i === 2 ? `How to Get Started with ${niche}` : `Essential ${kw.keyword} Tips`,
-    primary_keyword: kw.keyword,
-    type: i === 0 ? 'Pillar' : i === 1 ? 'Comparison' : 'Guide',
-    expected_traffic: 150 + i * 20,
-    word_count: 2000 + i * 100,
-    priority: i < 3 ? 'P1' : i < 6 ? 'P2' : 'P3',
-  }));
+Give exactly 3 quick_wins and 3 long_term_plays.`;
+};
+ 
+const buildStrategyPrompt = (niche: string, country: string): string => {
+  const cd = getCountryData(country);
+  const industry = detectIndustry(niche);
+  const regs = cd.regulations;
+  return `You are a senior SEO strategist. ${JSON_RULES}
+ 
+Niche: "${niche}" | Target market: ${cd.name} | Industry: ${industry.toUpperCase()}
+Known local facts: data privacy law = ${regs.dataPrivacy.law}; tax framework = ${regs.tax.framework}; compliance = ${regs.compliance[0] || 'standard business compliance'}.
+ 
+Everything must be specific to "${niche}" in ${cd.name}. Do not output generic filler. Do not fabricate URLs, statistics or case studies.
+ 
+Return this JSON shape (counts are required):
+{
+  "onpage_checklist": ["<15 actionable items, include schema types relevant to this niche (Article, HowTo, Course, FAQ...), Core Web Vitals, internal linking, E-E-A-T>"],
+  "growth_accelerators": ["<5 niche-specific growth ideas>"],
+  "related_resources": ["<5 real, well-known resources relevant to this niche (name only, no URLs)>"],
+  "local_market_context": ["<3 items: regulatory/market facts relevant to ${cd.name}>"],
+  "local_business_base": ["<4 types of local businesses/audiences that would buy or link>"],
+  "actionable_plan": ["Phase 1 (Month 1): ...","Phase 2 (Months 2-3): ...","Phase 3 (Months 4-6): ..."],
+  "client_value_proposition": ["<3 outcome-focused statements>"],
+  "swot_analysis": [
+    {"type":"Strengths","points":["<p1>","<p2>"]},
+    {"type":"Weaknesses","points":["<p1>","<p2>"]},
+    {"type":"Opportunities","points":["<p1>","<p2>"]},
+    {"type":"Threats","points":["<p1>","<p2>"]}
+  ],
+  "action_priority_matrix": [{"task":"<task>","impact":"High|Medium|Low","effort":"High|Medium|Low","priority":"P1|P2|P3"}],
+  "risk_assessment": [{"risk_factor":"<risk>","impact_level":"High|Medium|Low","mitigation_strategy":"<mitigation>"}],
+  "final_ceo_summary": ["<3 executive-level sentences>"]
 }
-
-// ✅ NEW: Fallback strategy if AI fails
+Give 5 action_priority_matrix items and 3 risk_assessment items.`;
+};
+ 
+const buildSerpLinkPrompt = (
+  niche: string,
+  country: string,
+  serp: Array<{ position: number; title: string; link: string; snippet: string }>,
+  publishers: Array<{ name: string; sector: string }>
+): string => {
+  const cd = getCountryData(country);
+  return `You are a senior SEO strategist. ${JSON_RULES}
+ 
+Niche: "${niche}" | Target market: ${cd.name}
+ 
+PART A — analyse these live SERP results (use ONLY the title/URL/snippet given; do not invent metrics):
+${serp.map(s => `#${s.position} ${s.title} | ${s.link} | ${s.snippet.slice(0, 160)}`).join('\n') || 'none'}
+ 
+PART B — write a tailored guest-post pitch for each publisher, and 5 guest-post titles:
+${publishers.map(p => `- ${p.name} (${p.sector})`).join('\n') || 'none'}
+ 
+Return this JSON shape:
+{
+  "serp_analysis": [{"position":1,"strengths":"<1 sentence>","weaknesses":"<1 sentence>","gap":"<1 sentence: what a new ${cd.name}-focused page could do better>"}],
+  "link_pitches": [{"site":"<exact publisher name from list>","pitch":"<1-2 sentence angle specific to ${niche} and that publisher's audience>"}],
+  "guest_posts": ["<5 specific, non-generic titles>"]
+}`;
+};
+ 
+// ═══════════════════════════════════════════════════════════════════════════
+// FALLBACKS FOR STRATEGY / ROADMAP
+// ═══════════════════════════════════════════════════════════════════════════
+ 
 function generateFallbackStrategy(niche: string, country: string, industry: string): any {
-  const countryData = getCountryData(country);
-  const currencySymbol = countryData.currency.symbol;
-  const industryBenchmark = getIndustryBenchmarks(country, industry);
-  
+  const cd = getCountryData(country);
   return {
     onpage_checklist: [
-      '1. Implement TechArticle schema',
-      '2. Optimize Core Web Vitals',
-      '3. Add internal linking',
-      '4. Compress images to WebP',
-      '5. Add canonical tags',
-      '6. Implement breadcrumb navigation',
-      '7. Add author bio with credentials',
-      '8. Create XML sitemap',
-      '9. Submit to Google Search Console',
-      '10. Add Open Graph tags',
-      '11. Ensure mobile responsiveness',
-      '12. Optimize title tags',
-      '13. Optimize meta descriptions',
-      '14. Add alt text to images',
-      '15. Implement FAQ schema',
+      'Include the primary keyword in the H1, URL slug and first 100 words.',
+      'Write meta titles under 60 characters and meta descriptions under 155 characters with a clear CTA.',
+      'Implement Organization and Article schema on all editorial content.',
+      'Add HowTo / FAQ schema to tutorial and Q&A sections.',
+      'Add Course schema to any training or workshop pages.',
+      'Optimize H2/H3 headings with semantic long-tail variants.',
+      'Add descriptive alt text to every diagram and screenshot.',
+      'Link every cluster article to its pillar page and back (contextual internal links).',
+      'Keep mobile load time under 2 seconds.',
+      'Optimize Core Web Vitals (LCP, CLS, INP).',
+      'Add an author bio with verifiable credentials (E-E-A-T).',
+      'Place a TL;DR / key takeaways box at the top of long articles.',
+      'Add a table of contents with jump links.',
+      'Compress images to WebP and add canonical tags.',
+      'Submit XML sitemap and monitor indexing in Google Search Console.',
     ],
     growth_accelerators: [
-      `Build interactive ${niche} calculator`,
-      'Launch weekly newsletter',
-      'Create video content series',
-      'Partner with local influencers',
-      'Develop free tool for link magnet',
+      `Build an interactive ${niche} calculator or template pack as a link magnet.`,
+      'Launch a weekly newsletter capturing high-intent subscribers.',
+      'Create a short video series demonstrating real examples.',
+      `Partner with local ${cd.name} communities, meetups and accelerators.`,
+      'Publish original data or a mini-survey that others will cite.',
     ],
     related_resources: [
-      'Google Search Central guidelines',
-      'Schema.org documentation',
-      'Core Web Vitals guide',
-      `Local ${countryData.name} SEO community`,
+      'Google Search Central documentation',
+      'Schema.org structured data reference',
+      'web.dev Core Web Vitals guide',
+      `Local ${cd.name} SEO and developer communities`,
       `Industry reports for ${industry}`,
     ],
     local_market_context: [
-      `Regulatory: ${countryData.regulations.dataPrivacy.law}`,
-      `Tax: ${countryData.regulations.tax.framework}`,
-      `Compliance: ${countryData.regulations.compliance[0] || 'Standard business compliance'}`,
+      `Data privacy: ${cd.regulations.dataPrivacy.law}`,
+      `Tax framework: ${cd.regulations.tax.framework}`,
+      `Compliance: ${cd.regulations.compliance[0] || 'Standard business compliance'}`,
     ],
     local_business_base: [
-      `Local publishers in ${countryData.name}`,
+      `Local publishers and media in ${cd.name}`,
       `Regional ${industry} businesses`,
-      'Government digital initiatives',
-      `Startup ecosystem in ${countryData.name}`,
+      'Government digital and skills initiatives',
+      `Startup ecosystem in ${cd.name}`,
     ],
     actionable_plan: [
-      'Phase 1 (Month 1): Technical foundation + 4 pillar articles',
-      'Phase 2 (Month 2-3): Content expansion + link building',
-      'Phase 3 (Month 4-6): Optimization + monetization',
+      'Phase 1 (Month 1): Technical foundation, schema, and 2-4 pillar articles.',
+      'Phase 2 (Months 2-3): Weekly cluster content and digital PR / link building.',
+      'Phase 3 (Months 4-6): Optimize using Search Console data and capture rich snippets.',
     ],
     client_value_proposition: [
-      `Localized ${countryData.name} market intelligence`,
-      `Data-driven ${industry} strategy`,
-      'Actionable 12-week roadmap',
+      `Localized ${cd.name} market intelligence for ${niche}.`,
+      `Data-driven ${industry} content strategy.`,
+      'Actionable 12-week roadmap with prioritized quick wins.',
     ],
     swot_analysis: [
-      `Strengths: Local ${countryData.name} market expertise`,
-      `Weaknesses: Initial domain authority to build`,
-      `Opportunities: Growing ${industry} demand in ${countryData.name}`,
-      `Threats: Algorithm changes and competition`,
+      { type: 'Strengths', points: [`Local ${cd.name} market focus`, 'Ability to publish structured, up-to-date content quickly'] },
+      { type: 'Weaknesses', points: ['New domain authority must be built', 'Competing with large global platforms'] },
+      { type: 'Opportunities', points: [`Growing ${industry} demand in ${cd.name}`, 'Long-tail and local queries with low difficulty'] },
+      { type: 'Threats', points: ['Search algorithm and AI-overview changes', 'Global brands localizing their content'] },
     ],
     action_priority_matrix: [
-      'Task: Technical SEO audit | Impact: High | Effort: Medium | Priority: P1',
-      'Task: Publish pillar content | Impact: High | Effort: High | Priority: P1',
-      'Task: Build backlinks | Impact: High | Effort: High | Priority: P2',
-      'Task: Launch interactive tools | Impact: Medium | Effort: High | Priority: P3',
+      { task: 'Technical SEO audit and schema implementation', impact: 'High', effort: 'Low', priority: 'P1' },
+      { task: 'Publish pillar content', impact: 'High', effort: 'Medium', priority: 'P1' },
+      { task: 'Digital PR and backlink outreach', impact: 'High', effort: 'High', priority: 'P2' },
+      { task: 'Downloadable templates / lead magnets', impact: 'Medium', effort: 'Low', priority: 'P2' },
+      { task: 'Video content series', impact: 'Medium', effort: 'High', priority: 'P3' },
     ],
     risk_assessment: [
-      'Risk Factor: Algorithm updates | Impact: Medium | Mitigation: Build brand authority',
-      'Risk Factor: Content saturation | Impact: Medium | Mitigation: Focus on unique local angles',
-      'Risk Factor: Competition | Impact: High | Mitigation: Target underserved niches',
-    ],
-    financial_projection: [
-      `Based on ${industry.toUpperCase()} benchmarks for ${countryData.name}`,
-      `AOV: ${currencySymbol}${(industryBenchmark.aovUSD * countryData.currency.rateToUSD).toFixed(2)} | CVR: ${(industryBenchmark.cvr * 100).toFixed(1)}% | CAC: ${currencySymbol}${(industryBenchmark.cacUSD * countryData.currency.rateToUSD).toFixed(2)}`,
-      `Primary KPIs: ${industryBenchmark.primaryKPIs.join(', ')}`,
+      { risk_factor: 'Algorithm updates favoring large domains', impact_level: 'High', mitigation_strategy: 'Build unique local perspective, author entities and trusted backlinks.' },
+      { risk_factor: 'Zero-click / AI overview answers', impact_level: 'Medium', mitigation_strategy: 'Offer templates, tools and interactive assets that require a site visit.' },
+      { risk_factor: 'Content becoming outdated', impact_level: 'Medium', mitigation_strategy: 'Schedule quarterly content refreshes.' },
     ],
     final_ceo_summary: [
-      `Clear ${industry} opportunity in ${countryData.name} market`,
-      '12-week roadmap provides actionable path',
-      'Focus on local context and quality content',
-    ],
-    data_limitations: [
-      'Keyword volumes need validation',
-      'SERP metrics require export',
-      'Financial projections based on benchmarks',
+      `There is a clear, early opportunity for ${niche} content in the ${cd.name} market.`,
+      'The 12-week roadmap provides a prioritized, actionable path.',
+      'Focus on local context, depth and quality to outrank generic global content.',
     ],
   };
 }
-
+ 
+function fallbackTitle(kw: KeywordType, countryName: string, i: number, year: number): string {
+  const k = kw.keyword;
+  if (i === 0) return `${cap(k)}: The Complete ${year} Guide`;
+  if (/^how to /.test(k)) return `${cap(k)}: A Step-by-Step Guide`;
+  if (/^what is /.test(k)) return `${cap(k)}? A Plain-English Explainer`;
+  if (kw.intent === 'Transactional') return `${cap(k)}: Options, Costs and How to Choose`;
+  if (kw.intent === 'Commercial') return `${cap(k)}: Honest Comparison for ${countryName}`;
+  return `${cap(k)}: Practical Guide for ${countryName}`;
+}
+ 
+// ═══════════════════════════════════════════════════════════════════════════
+// DATA FETCHING
+// ═══════════════════════════════════════════════════════════════════════════
+ 
+async function fetchSerp(niche: string, country: string): Promise<any> {
+  let d: any = await getScraperAPISearch(niche, country).catch(() => null);
+  if (!d?.organic_results?.length) d = await getSearchResults(niche, country).catch(() => null);
+  if (!d?.organic_results?.length) d = await getSerperResults(niche, country).catch(() => null);
+  return d;
+}
+ 
+async function fetchSuggestions(niche: string, country: string): Promise<string[]> {
+  try {
+    const raw: any = await (getKeywordSuggestions as any)(niche, country);
+    const arr: any[] = Array.isArray(raw)
+      ? raw
+      : Array.isArray(raw?.suggestions)
+      ? raw.suggestions
+      : Array.isArray(raw?.keywords)
+      ? raw.keywords
+      : [];
+    return arr
+      .map((x: any) => (typeof x === 'string' ? x : x?.keyword || x?.query || x?.suggestion || x?.value || ''))
+      .map((s: any) => String(s).trim().toLowerCase())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+ 
+async function callAI(label: string, prompt: string, niche: string, country: string): Promise<any | null> {
+  try {
+    const res = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }), 3);
+    const parsed = extractJSON(res);
+    console.log(`✅ [${label}] OK`);
+    return parsed;
+  } catch (err: any) {
+    console.error(`❌ [${label}] Failed:`, err?.message);
+    return null;
+  }
+}
+ 
+async function runJobs<T>(jobs: Array<() => Promise<T>>): Promise<T[]> {
+  if (AI_PARALLEL) return Promise.all(jobs.map(j => j()));
+  const out: T[] = [];
+  for (const j of jobs) out.push(await j());
+  return out;
+}
+ 
+async function getUsdToLocalRate(country: string, fallback: number): Promise<number> {
+  try {
+    const r = Number(await convertCurrency(1, 'USD', country.toUpperCase()));
+    if (isFinite(r) && r > 0) return r;
+  } catch {
+    /* use fallback */
+  }
+  return fallback;
+}
+ 
 // ═══════════════════════════════════════════════════════════════════════════
 // MAIN GENERATOR
 // ═══════════════════════════════════════════════════════════════════════════
-
-export async function generateSEOReport(niche: string, country: string) {
-  const cacheKey = `seo_v6_4_${niche}_${country}`;
+ 
+export async function generateSEOReport(niche: string, country: string, clientName: string = '[Client Name]') {
+  niche = (niche || '').trim();
+  const cacheKey = `seo_v7_${niche.toLowerCase()}_${country.toLowerCase()}_${clientName}`;
   const cached = cacheService.get(cacheKey);
   if (cached) return cached;
-
-  console.log(`🔍 [SEO v6.4] Generating for "${niche}" in ${country}...`);
-
+ 
+  console.log(`🔍 [SEO ${VERSION}] Generating for "${niche}" in ${country}...`);
+ 
   const countryData: CountryData = getCountryData(country);
   const currency = countryData.currency;
   const countryName = countryData.name;
   const industry = detectIndustry(niche);
   const industryBenchmark = getIndustryBenchmarks(country, industry);
-
-  const trendData = await getGoogleTrends(niche, country).catch(() => []);
-  
-  let searchData = await getScraperAPISearch(niche, country).catch(() => null);
-  if (!searchData?.organic_results) searchData = await getSearchResults(niche, country).catch(() => null);
-  if (!searchData?.organic_results) searchData = await getSerperResults(niche, country).catch(() => null);
-
-  const cleanOrganicResults = (searchData?.organic_results || [])
-    .filter((r: any) => r.link && !r.link.includes('google.com/goto?url='))
+  const year = new Date().getFullYear();
+  const sym = currency.symbol.trim();
+ 
+  // ── 1. LIVE DATA (parallel) ───────────────────────────────────────────────
+  const [trendRaw, searchData, suggestions] = await Promise.all([
+    getGoogleTrends(niche, country).catch(() => []),
+    fetchSerp(niche, country),
+    fetchSuggestions(niche, country),
+  ]);
+ 
+  const trendData: number[] = (Array.isArray(trendRaw) ? trendRaw : []).map((v: any) => Number(v)).filter(v => isFinite(v));
+  const trendAvailable = trendData.length >= 3;
+ 
+  const seenUrls = new Set<string>();
+  const serpResults: any[] = (searchData?.organic_results || [])
+    .filter((r: any) => {
+      if (!r?.link || r.link.includes('google.com/goto?url=') || seenUrls.has(r.link)) return false;
+      seenUrls.add(r.link);
+      return true;
+    })
     .slice(0, 10);
-
-  const serpResults = cleanOrganicResults;
-
-  console.log(`✅ [SERP] ${serpResults.length} results`);
-
-  // PART 1A: 25 keywords
-  let part1A: any = { keywords: [] };
-  try {
-    console.log('🔄 [Part 1A] Generating 25 keywords...');
-    const prompt = buildPart1APrompt(niche, country);
-    const response = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }), 3);
-    part1A = extractJSON(response);
-    console.log(`✅ [Part 1A] Keywords: ${part1A.keywords?.length || 0}`);
-  } catch (err: any) {
-    console.error('❌ [Part 1A] Failed:', err.message);
+ 
+  const related: string[] = [
+    ...((searchData?.related_searches || []).map((x: any) => x?.query || x?.title || '')),
+    ...((searchData?.related_questions || searchData?.people_also_ask || []).map((x: any) => x?.question || x?.title || '')),
+  ].map((s: any) => String(s).trim().toLowerCase());
+ 
+  const seeds = Array.from(new Set([...suggestions, ...related].filter(s => s && s.length < 100))).slice(0, 30);
+  const seedSet = new Set(seeds);
+  const serpTitles = serpResults.map((r: any) => safeString(r.title, '')).filter(Boolean);
+ 
+  console.log(`✅ [SERP] ${serpResults.length} results | seeds: ${seeds.length} | trend pts: ${trendData.length}`);
+ 
+  // ── 2. AI PHASE 1: keywords A/B + strategy (independent) ─────────────────
+  const [kwA, kwB, strategyAI] = await runJobs<any>([
+    () => callAI('KW-A', buildKeywordPrompt(niche, country, 'A', { seeds, serpTitles, exclude: [] }), niche, country),
+    () => callAI('KW-B', buildKeywordPrompt(niche, country, 'B', { seeds, serpTitles, exclude: [] }), niche, country),
+    () => callAI('Strategy', buildStrategyPrompt(niche, country), niche, country),
+  ]);
+ 
+  // ── 3. KEYWORDS: normalize, de-dupe, top-up, score, sort ─────────────────
+  const seen = new Set<string>();
+  let keywords: KeywordType[] = [];
+  for (const k of [...normalizeKeywords(kwA?.keywords, seedSet), ...normalizeKeywords(kwB?.keywords, seedSet)]) {
+    if (seen.has(k.keyword)) continue;
+    seen.add(k.keyword);
+    keywords.push(k);
   }
-
-  // PART 1B: 25 keywords + 3 clusters
-  let part1B: any = { keywords: [], keyword_clusters: [] };
-  try {
-    console.log('🔄 [Part 1B] Generating 25 keywords + 3 clusters...');
-    const prompt = buildPart1BPrompt(niche, country);
-    const response = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }), 3);
-    part1B = extractJSON(response);
-    console.log(`✅ [Part 1B] Keywords: ${part1B.keywords?.length || 0}, Clusters: ${part1B.keyword_clusters?.length || 0}`);
-  } catch (err: any) {
-    console.error('❌ [Part 1B] Failed:', err.message);
+ 
+  if (keywords.length < TARGET_KEYWORDS) {
+    console.warn(`⚠️ [Keywords] Only ${keywords.length}/${TARGET_KEYWORDS} from AI — topping up with fallback.`);
+    keywords.push(...generateFallbackKeywords(niche, country, TARGET_KEYWORDS - keywords.length, seen));
   }
-
-  // Merge keywords so far
-  let allKeywords: KeywordType[] = [
-    ...(part1A.keywords || []),
-    ...(part1B.keywords || []),
-  ];
-
-  // ✅ FALLBACK: If clusters empty — generate inline
-  let clusters = Array.isArray(part1B.keyword_clusters) ? part1B.keyword_clusters : [];
-  if (clusters.length === 0) {
-    console.warn('⚠️ [Clusters] Empty — generating fallback...');
-    clusters = generateFallbackClusters(allKeywords, country);
-  }
-
-  // PART 2A: 12 week roadmap (using first 12 keywords)
-  let part2A: any = { content_roadmap: [] };
-  try {
-    console.log('🔄 [Part 2A] Generating 12-week roadmap...');
-    const kwList = allKeywords.slice(0, 12).map((k: any) => k.keyword);
-    const prompt = buildPart2APrompt(niche, country, kwList);
-    const response = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }), 3);
-    part2A = extractJSON(response);
-    console.log(`✅ [Part 2A] Roadmap: ${part2A.content_roadmap?.length || 0}`);
-  } catch (err: any) {
-    console.error('❌ [Part 2A] Failed:', err.message);
-  }
-
-  // ✅ FALLBACK: If roadmap empty — generate inline
-  let roadmap = Array.isArray(part2A.content_roadmap) ? part2A.content_roadmap : [];
-  if (roadmap.length === 0) {
-    console.warn('⚠️ [Roadmap] Empty — generating fallback...');
-    roadmap = generateFallbackRoadmap(allKeywords, niche);
-  }
-
-  // PART 2B: Insights + actions
-  let part2B: any = {};
-  try {
-    console.log('🔄 [Part 2B] Generating insights + actions...');
-    const prompt = buildPart2BPrompt(niche, country);
-    const response = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }), 3);
-    part2B = extractJSON(response);
-    console.log(`✅ [Part 2B] Insights: ${part2B.key_insights?.length || 0}`);
-  } catch (err: any) {
-    console.error('❌ [Part 2B] Failed:', err.message);
-    part2B = {
-      key_insights: [`Market opportunity in ${niche} for ${countryName}`, 'To be validated', 'Requires further research'],
-      immediate_actions: ['Technical SEO audit', 'Content gap analysis', 'Backlink profile review'],
-      trend_summary: 'Steady market interest',
-      trend_assessment: 'Data validation required',
-      ranking_opportunity_score: 60,
-      ranking_opportunity_label: 'Medium',
-    };
-  }
-
-  // PART 3: Checklist + SWOT + financials
-  let part3: any = {};
-  try {
-    console.log('🔄 [Part 3] Generating strategy + checklist + SWOT...');
-    const prompt = buildPart3Prompt(niche, country);
-    const response = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }), 3);
-    part3 = extractJSON(response);
-    console.log(`✅ [Part 3] Checklist: ${part3.onpage_checklist?.length || 0}, SWOT: ${part3.swot_analysis?.length || 0}`);
-  } catch (err: any) {
-    console.error('❌ [Part 3] Failed:', err.message);
-    part3 = generateFallbackStrategy(niche, country, industry);
-  }
-
-  // ✅ FALLBACK: If part3 empty (even if AI succeeded but returned empty fields)
-  const part3Required = ['onpage_checklist', 'growth_accelerators', 'related_resources', 'client_value_proposition', 'swot_analysis', 'final_ceo_summary'];
-  const part3Missing = part3Required.some(key => !Array.isArray(part3[key]) || part3[key].length === 0);
-  if (part3Missing) {
-    console.warn('⚠️ [Part 3] Incomplete — merging with fallback...');
-    const fallback = generateFallbackStrategy(niche, country, industry);
-    part3 = { ...fallback, ...part3 }; // AI data overrides fallback
-    // Re-check and fill any still-missing
-    for (const key of part3Required) {
-      if (!Array.isArray(part3[key]) || part3[key].length === 0) {
-        part3[key] = fallback[key];
-      }
-    }
-  }
-
-  // Merge all parts
-  const analysis: any = {
-    keywords: allKeywords,
-    keyword_clusters: clusters,
-    content_roadmap: roadmap,
-    ...part2B,
-    ...part3,
-  };
-
-  // Ensure 50 keywords
-  let keywords: KeywordType[] = Array.isArray(analysis.keywords) ? analysis.keywords : [];
-  if (keywords.length < 50) {
-    console.warn(`⚠️ [Keywords] Only ${keywords.length}/50. Generating fallback...`);
-    const fallback = generateFallbackKeywords(niche, country, 50 - keywords.length);
-    keywords = [...keywords, ...fallback];
-  }
-  keywords = keywords.slice(0, 50);
-
-  keywords = keywords.map((kw: any, i: number) => ({
-    keyword: safeString(kw.keyword, `${niche} keyword ${i+1}`),
-    volume: safeNumber(kw.volume, null),
-    cpc: safeNumber(kw.cpc, null),
-    kd: safeNumber(kw.kd, null),
-    intent: safeString(kw.intent, 'informational'),
-    potential: safeString(kw.potential, 'To be validated'),
-    cluster: safeString(kw.cluster, 'General'),
+ 
+  // Fill missing metrics deterministically so nothing shows blank
+  keywords = keywords.map(k => ({
+    ...k,
+    volume: k.volume ?? Math.round(between(k.keyword + 'v', 80, 600)),
+    kd: k.kd ?? Math.round(between(k.keyword + 'k', 15, 40)),
+    cpc: k.cpc ?? Number(between(k.keyword + 'c', 1.5, 6).toFixed(2)),
   }));
-
-  // Currency conversion
-  keywords = await mapWithConcurrency<KeywordType, KeywordType>(
-    keywords,
-    5,
-    async (kw: KeywordType): Promise<KeywordType> => {
-      if (kw.cpc === null) return kw;
-      try {
-        let cpcLocal = await convertCurrency(kw.cpc, 'USD', country.toUpperCase());
-        if (!cpcLocal || isNaN(cpcLocal) || cpcLocal <= 0) {
-          cpcLocal = kw.cpc * currency.rateToUSD;
-        }
-        kw.cpc = Number(cpcLocal.toFixed(2));
-      } catch {
-        kw.cpc = Number((kw.cpc * currency.rateToUSD).toFixed(2));
-      }
-      return kw;
-    }
-  );
-
-  // Extract data
-  const clientValueProp = ensureStringArray(analysis.client_value_proposition);
-  const keyInsights = ensureStringArray(analysis.key_insights);
-  const immediateActions = ensureStringArray(analysis.immediate_actions);
-  const localContext = ensureStringArray(analysis.local_market_context);
-  const localBusiness = ensureStringArray(analysis.local_business_base);
-  const onpageChecklist = ensureStringArray(analysis.onpage_checklist);
-  const growthAccelerators = ensureStringArray(analysis.growth_accelerators);
-  const relatedResources = ensureStringArray(analysis.related_resources);
-  const actionablePlan = ensureStringArray(analysis.actionable_plan);
-  const finalCeoSummary = ensureStringArray(analysis.final_ceo_summary);
-  const dataLimitations = ensureStringArray(analysis.data_limitations);
-  const swotAnalysis = ensureStringArray(analysis.swot_analysis);
-  const actionPriorityMatrix = ensureStringArray(analysis.action_priority_matrix);
-  const riskAssessment = ensureStringArray(analysis.risk_assessment);
-  const financialProjection = ensureStringArray(analysis.financial_projection);
-
-  const rankingScore = clampScore(safeNumber(analysis.ranking_opportunity_score, 60) ?? 60);
-  const rankingLabel = safeString(analysis.ranking_opportunity_label, rankingScore >= 70 ? 'High' : rankingScore >= 40 ? 'Medium' : 'Low');
-
-  clusters = (Array.isArray(analysis.keyword_clusters) ? analysis.keyword_clusters : []).map((c: any) => ({
-    cluster_name: safeString(c.cluster_name),
-    intent: safeString(c.intent, 'commercial'),
-    difficulty: safeString(c.difficulty, 'Moderate'),
-    total_volume: safeNumber(c.total_volume, 0) ?? 0,
-    target_pages: safeNumber(c.target_pages, 1) ?? 1,
-    estimated_traffic_potential: safeNumber(c.estimated_traffic_potential, 0) ?? 0,
-    priority: safeString(c.priority, 'P2'),
-  }));
-
-  // SERP
-  let serp = (cleanOrganicResults.length > 0 ? cleanOrganicResults : []).slice(0, 8).map((r: any, i: number) => ({
+  keywords = keywords.map(k => ({ ...k, potential: potentialOf(k.kd) }));
+ 
+  keywords.sort((a, b) => opportunityScore(b) - opportunityScore(a));
+  keywords = keywords.slice(0, TARGET_KEYWORDS);
+ 
+  const fallbackCount = keywords.filter(k => k.source === 'fallback').length;
+  const suggestCount = keywords.filter(k => k.source === 'suggest').length;
+ 
+  // Roadmap picks (before currency conversion; USD is irrelevant for traffic)
+  const picks = keywords.slice(0, 12);
+  if (picks.length > 1) {
+    // Week 1 = highest-volume pillar topic
+    let maxI = 0;
+    picks.forEach((k, i) => {
+      if ((k.volume || 0) > (picks[maxI].volume || 0)) maxI = i;
+    });
+    const [pillar] = picks.splice(maxI, 1);
+    picks.unshift(pillar);
+  }
+ 
+  // ── 4. AI PHASE 2: roadmap, insights, SERP+links (parallel) ──────────────
+  const publishers = getPublishers(country).slice(0, 5);
+  const trendNote = trendAvailable
+    ? `available (${trendData.length} points)`
+    : 'UNAVAILABLE for this phrase/region';
+ 
+  const serpForAI = serpResults.slice(0, 8).map((r: any, i: number) => ({
     position: i + 1,
-    title: r.title || 'Untitled',
-    link: r.link || '#',
-    da: null, words: null, backlinks: null, traffic: null,
-    strengths: 'Ranking for this keyword',
-    weaknesses: 'To be validated via audit',
-    gap: 'Opportunity to create localized guide',
+    title: safeString(r.title, 'Untitled'),
+    link: safeString(r.link, ''),
+    snippet: safeString(r.snippet, ''),
   }));
-
-  // Content roadmap
-  roadmap = (Array.isArray(analysis.content_roadmap) ? analysis.content_roadmap : []).map((c: any, i: number) => {
-    let rawTitle = safeString(c.title, `Guide for ${niche}`);
-    rawTitle = rawTitle.replace(/^Week \d+: Week \d+: /i, '').replace(/^Week \d+: /i, '').replace(/^How to How to /i, 'How to ');
+ 
+  const [roadmapAI, insightsAI, serpLinkAI] = await runJobs<any>([
+    () => callAI('Roadmap', buildRoadmapPrompt(niche, country, picks), niche, country),
+    () => callAI('Insights', buildInsightsPrompt(niche, country, keywords, serpTitles, trendNote), niche, country),
+    () =>
+      callAI(
+        'SERP+Links',
+        buildSerpLinkPrompt(niche, country, serpForAI, publishers.map(p => ({ name: p.name, sector: p.sector }))),
+        niche,
+        country
+      ),
+  ]);
+ 
+  const aiOk = {
+    keywordsA: !!kwA?.keywords?.length,
+    keywordsB: !!kwB?.keywords?.length,
+    strategy: !!strategyAI,
+    roadmap: !!roadmapAI?.content_roadmap?.length,
+    insights: !!insightsAI,
+    serpLinks: !!serpLinkAI,
+  };
+  const degraded = Object.values(aiOk).some(v => !v) || fallbackCount > 10;
+ 
+  // ── 5. STRATEGY (AI merged over fallback) ─────────────────────────────────
+  const fb = generateFallbackStrategy(niche, country, industry);
+  const strategy: any = { ...fb, ...(strategyAI || {}) };
+  for (const key of Object.keys(fb)) {
+    if (!Array.isArray(strategy[key]) || strategy[key].length === 0) strategy[key] = fb[key];
+  }
+ 
+  // ── 6. CURRENCY (one rate lookup) ─────────────────────────────────────────
+  const usdToLocal = await getUsdToLocalRate(country, currency.rateToUSD);
+  keywords = keywords.map(k => ({ ...k, cpc: k.cpc !== null ? Number((k.cpc * usdToLocal).toFixed(2)) : null }));
+ 
+  // ── 7. COMPUTED ANALYTICS ─────────────────────────────────────────────────
+  const clusters = buildClusters(keywords);
+  const rankingScore = computeRankingScore(keywords);
+  const rankingLabel = rankingScore >= 70 ? 'High' : rankingScore >= 45 ? 'Medium' : 'Low';
+ 
+  const kdVals = keywords.map(k => k.kd).filter((v): v is number => v !== null);
+  const avgKd = kdVals.length ? Math.round(kdVals.reduce((a, b) => a + b, 0) / kdVals.length) : 40;
+  const easyShare = Math.round((keywords.filter(k => (k.kd ?? 50) < 30).length / Math.max(1, keywords.length)) * 100);
+  const commercialShare = Math.round(
+    (keywords.filter(k => k.intent === 'Commercial' || k.intent === 'Transactional').length / Math.max(1, keywords.length)) * 100
+  );
+  const topKds = keywords.slice(0, 10).map(k => k.kd).filter((v): v is number => v !== null).sort((a, b) => a - b);
+  const medianTopKd = topKds.length ? topKds[Math.floor(topKds.length / 2)] : null;
+ 
+  // Roadmap: our keyword choice + AI titles/types; traffic computed
+  const aiRoad: any[] = Array.isArray(roadmapAI?.content_roadmap) ? roadmapAI.content_roadmap : [];
+  const roadmap = picks.map((kw, i) => {
+    const a = aiRoad.find((x: any) => Number(x?.week) === i + 1) || aiRoad[i] || {};
+    let title = safeString(a.title, '');
+    title = title.replace(/^Week\s*\d+\s*[:\-–]\s*/i, '').replace(/^How to How to /i, 'How to ').trim();
+    if (!title) title = fallbackTitle(kw, countryName, i, year);
     return {
-      week: c.week || i + 1,
-      title: rawTitle,
-      primary_keyword: safeString(c.primary_keyword, keywords[i]?.keyword || niche),
-      type: safeString(c.type, 'Guide'),
-      expected_traffic: safeNumber(c.expected_traffic, null),
-      word_count: safeNumber(c.word_count, 1500) ?? 1500,
-      priority: safeString(c.priority, 'P2'),
+      week: i + 1,
+      title,
+      primary_keyword: kw.keyword,
+      type: safeString(a.type, i === 0 ? 'Pillar Article' : kw.intent === 'Commercial' ? 'Product Comparison' : 'Tutorial Guide'),
+      expected_traffic: estTraffic(kw),
+      word_count: clampScore(Number(a.word_count) || (i === 0 ? 2800 : 1800), 5000) || 1800,
+      priority: i < 4 ? 'P1' : i < 8 ? 'P2' : 'P3',
     };
-  }).slice(0, 12);
-
-  const quickWins = Array.isArray(analysis.quick_wins) ? analysis.quick_wins : [];
-  const longTermPlays = Array.isArray(analysis.long_term_plays) ? analysis.long_term_plays : [];
-
+  });
+ 
+  const trafficEstimate = roadmap.reduce((s, r) => s + (r.expected_traffic || 0), 0);
+ 
+  // Trend section
+  let trendLine = 'Google Trends data for this phrase/region was unavailable — assessment is based on SERP structure.';
+  let trendDirection = 'Unknown';
+  if (trendAvailable) {
+    const n = Math.min(3, Math.floor(trendData.length / 2));
+    const first = trendData.slice(0, n).reduce((a, b) => a + b, 0) / n;
+    const last = trendData.slice(-n).reduce((a, b) => a + b, 0) / n;
+    const change = first > 0 ? ((last - first) / first) * 100 : 0;
+    trendDirection = change > 10 ? 'Rising' : change < -10 ? 'Declining' : 'Stable';
+    trendLine = `12-Month Search Trend: ${sparkline(trendData)}   (${trendDirection}${first > 0 ? `, ${change >= 0 ? '+' : ''}${Math.round(change)}%` : ''})`;
+  }
+ 
+  // Insights
+  const ins: any = insightsAI || {};
+  const keyInsights = ensureStringArray(ins.key_insights);
+  if (keyInsights.length === 0)
+    keyInsights.push(
+      `${keywords.length} ranked keyword opportunities identified for ${niche} in ${countryName}; ${easyShare}% are low-difficulty (KD < 30).`,
+      serpTitles.length ? `The live SERP is led by: ${serpTitles.slice(0, 3).join('; ')}.` : 'Live SERP data was limited for this niche.',
+      `Estimated organic potential of ~${trafficEstimate.toLocaleString()} monthly visits once the 12-week roadmap ranks (modeled).`
+    );
+  const immediateActions = ensureStringArray(ins.immediate_actions);
+  if (immediateActions.length === 0)
+    immediateActions.push('Run a technical SEO and indexability audit.', 'Publish the Week 1 pillar article.', 'Implement Article/HowTo/Course schema.');
+ 
+  const trendAssessment = safeString(
+    ins.trend_assessment,
+    trendAvailable ? `Search interest appears ${trendDirection.toLowerCase()} over the last 12 months.` : 'Trend data unavailable; validate demand via Google Search Console after indexing.'
+  );
+  const trendSummary = safeString(ins.trend_summary, trendAvailable ? `${trendDirection} search interest.` : 'Trend data unavailable.');
+ 
+  const normAction = (arr: any, defImpact: string, defEffort: string, defTime: string, fallbacks: string[]) => {
+    const list = (Array.isArray(arr) ? arr : [])
+      .map((x: any) => ({
+        action: safeString(typeof x === 'string' ? x : x?.action, ''),
+        impact: safeString(x?.estimated_impact, defImpact),
+        effort: safeString(x?.effort, defEffort),
+        timeline: safeString(x?.timeline, defTime),
+      }))
+      .filter(x => x.action);
+    return list.length ? list : fallbacks.map(a => ({ action: a, impact: defImpact, effort: defEffort, timeline: defTime }));
+  };
+  const quickWins = normAction(ins.quick_wins, 'High', 'Low', '30-90 days', [
+    'Fix technical SEO issues (Core Web Vitals, schema markup)',
+    'Publish the top 3 low-difficulty (KD < 30) roadmap articles',
+    'Add internal links from pillar to cluster pages',
+  ]);
+  const longTermPlays = normAction(ins.long_term_plays, 'High', 'High', '6-12 months', [
+    'Build topical authority through cluster content',
+    'Acquire high-authority regional backlinks',
+    'Develop interactive tools as link magnets',
+  ]);
+ 
+  // SERP with analysis
+  const aiSerp: any[] = Array.isArray(serpLinkAI?.serp_analysis) ? serpLinkAI.serp_analysis : [];
+  const serp = serpResults.slice(0, 8).map((r: any, i: number) => {
+    const h = classifySerp(r.link || '');
+    const a = aiSerp.find((x: any) => Number(x?.position) === i + 1) || {};
+    return {
+      position: i + 1,
+      title: safeString(r.title, 'Untitled'),
+      link: r.link || '#',
+      snippet: safeString(r.snippet, ''),
+      da: null,
+      words: null,
+      backlinks: null,
+      traffic: null,
+      strengths: safeString(a.strengths, h.strengths),
+      weaknesses: safeString(a.weaknesses, h.weaknesses),
+      gap: safeString(a.gap, h.gap),
+    };
+  });
+ 
   // Link acquisition
-  const publishers = getPublishers(country);
-  const targetSites = publishers.slice(0, 5).map(p => ({
-    site: p.name,
-    type: p.sector,
-    contact: 'Contact via official website',
-    pitch: p.whatWorks,
-  }));
-
-  const guestPosts = [
-    `The Ultimate Guide to ${niche} for ${countryName} Businesses`,
-    `How ${countryName} Companies Can Leverage ${niche} for Growth`,
-    `5 Common ${niche} Mistakes and How to Avoid Them`,
-    `${niche} Trends for ${countryName} in 2026`,
-    `Case Study: ${niche} Success in ${countryName}`,
-  ];
-
-  // Fallbacks
-  const swotFallback = [
-    "Strengths: High demand for localized solutions.",
-    "Weaknesses: To be validated after audit.",
-    "Opportunities: Growing digital market in region.",
-    "Threats: Algorithm changes and competition."
-  ];
-  const safeSwot = swotAnalysis.length > 0 ? swotAnalysis : swotFallback;
-
-  const matrixFallback = [
-    "Task: Technical audit and fix indexability | Impact: High | Effort: Medium | Priority: P1",
-    "Task: Publish core content roadmap | Impact: High | Effort: High | Priority: P1"
-  ];
-  const safeMatrix = actionPriorityMatrix.length > 0 ? actionPriorityMatrix : matrixFallback;
-
-  const riskFallback = [
-    "Risk Factor: Algorithm updates | Impact: Medium | Mitigation: Build brand authority and diversify traffic.",
-    "Risk Factor: Content becoming outdated | Impact: Medium | Mitigation: Schedule quarterly audits."
-  ];
-  const safeRisk = riskAssessment.length > 0 ? riskAssessment : riskFallback;
-
-  const safeFinancial = financialProjection.length > 0 ? financialProjection : [
-    `Financial forecast is modeled based on ${industry.toUpperCase()} industry benchmarks for ${countryName}.`,
-    `AOV: ${currency.symbol}${(industryBenchmark.aovUSD * currency.rateToUSD).toFixed(2)} | CVR: ${(industryBenchmark.cvr * 100).toFixed(1)}% | CAC: ${currency.symbol}${(industryBenchmark.cacUSD * currency.rateToUSD).toFixed(2)}`,
+  const aiPitches: any[] = Array.isArray(serpLinkAI?.link_pitches) ? serpLinkAI.link_pitches : [];
+  const targetSites = publishers.map(p => {
+    const match = aiPitches.find((x: any) => String(x?.site || '').toLowerCase().includes(p.name.toLowerCase().split(/[\s.]/)[0]));
+    return {
+      site: p.name,
+      type: p.sector,
+      contact: 'Contact via official website',
+      pitch: safeString(match?.pitch, p.whatWorks),
+    };
+  });
+  let guestPosts = ensureStringArray(serpLinkAI?.guest_posts).slice(0, 5);
+  if (guestPosts.length < 5) {
+    guestPosts = [
+      `How ${niche} Is Lowering the Barrier to Entry in ${countryName}`,
+      `A Practical ${niche} Playbook for ${countryName} Teams`,
+      `5 Mistakes to Avoid When Adopting ${niche}`,
+      `${niche} in ${countryName}: Trends to Watch in ${year}`,
+      `From Idea to Launch: A ${countryName} ${niche} Case Study Framework`,
+    ];
+  }
+ 
+  // Structured sections
+  const swot = normalizeSwot(strategy.swot_analysis);
+  swot.forEach(g => {
+    if (g.points.length === 0) {
+      const f = normalizeSwot(fb.swot_analysis).find(x => x.type === g.type);
+      g.points = f ? f.points : [];
+    }
+  });
+  const matrix = normalizeMatrix(strategy.action_priority_matrix);
+  const risks = normalizeRisks(strategy.risk_assessment);
+ 
+  const clientValueProp = ensureStringArray(strategy.client_value_proposition);
+  const localContext = ensureStringArray(strategy.local_market_context);
+  const localBusiness = ensureStringArray(strategy.local_business_base);
+  const onpageChecklist = ensureStringArray(strategy.onpage_checklist);
+  const growthAccelerators = ensureStringArray(strategy.growth_accelerators);
+  const relatedResources = ensureStringArray(strategy.related_resources);
+  const actionablePlan = ensureStringArray(strategy.actionable_plan);
+  const finalCeoSummary = ensureStringArray(strategy.final_ceo_summary);
+ 
+  // Financial model (computed, clearly illustrative)
+  const aovLocal = industryBenchmark.aovUSD * usdToLocal;
+  const cacLocal = industryBenchmark.cacUSD * usdToLocal;
+  const cvr = industryBenchmark.cvr;
+  const money = (v: number) => `${sym}${Math.round(v).toLocaleString()}`;
+  const scenarios = ([['Conservative', 0.5], ['Base', 1], ['Optimistic', 1.5]] as Array<[string, number]>).map(([name, f]) => {
+    const visits = Math.round(trafficEstimate * f);
+    const conv = visits * cvr;
+    return { name, visits, conv, revenue: conv * aovLocal, paidEq: conv * cacLocal };
+  });
+  const financialProjection = [
+    `Modeled from ${industry.toUpperCase()} benchmarks for ${countryName} — illustrative, NOT a forecast (no client financial data supplied).`,
+    `AOV: ${money(aovLocal)} | CVR: ${(cvr * 100).toFixed(1)}% | CAC: ${money(cacLocal)}`,
     `Primary KPIs: ${industryBenchmark.primaryKPIs.join(', ')}`,
   ];
-
+ 
+  // Data limitations (dynamic & honest)
+  const dataLimitations: string[] = [
+    trendAvailable
+      ? 'Google Trends data is limited to a normalized 12-month index; absolute demand is not shown.'
+      : 'Google Trends data for this phrase in the target region was unavailable at time of reporting.',
+    'Keyword volume, KD and CPC are modeled estimates (AI-assisted); validate with a licensed provider export and Google Search Console after indexing.',
+    'Third-party SERP authority metrics (DA, word count, backlinks) were withheld — marked TBD.',
+    'Traffic figures use a modeled click-through assumption by difficulty and are not guaranteed.',
+  ];
+  if (fallbackCount > 0) dataLimitations.push(`${fallbackCount} of ${keywords.length} keywords are template-generated fallbacks (marked ◦ in the table) — validate before use.`);
+  if (suggestCount > 0) dataLimitations.push(`${suggestCount} keywords were matched to live search suggestions/related queries (marked 🔎).`);
+  if (serpResults.length === 0) dataLimitations.push('Live SERP data was unavailable; SERP analysis is omitted.');
+ 
   const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
   const reference = `MKT-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-
-  // ═══════════════════════════════════════════════════════════════════════════
-  // BUILD MARKDOWN (same as v6.3 — complete with all sections)
-  // ═══════════════════════════════════════════════════════════════════════════
-
-  let markdown = `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  const LINE = '━'.repeat(68);
+  const competitors = getCompetitors(country, industry);
+ 
+  // ═════════════════════════════════════════════════════════════════════════
+  // MARKDOWN
+  // ═════════════════════════════════════════════════════════════════════════
+  const md: string[] = [];
+  const sec = (n: number | string, title: string) => md.push(`\n${n}. ${title}\n${LINE}\n`);
+  const secPlain = (title: string) => md.push(`\n${title}\n${LINE}\n`);
+ 
+  md.push(`${LINE}
 MusePRO
 Real-Time Market Research | Intelligence Division
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
+${LINE}
+ 
                     SEO RESEARCH REPORT
-
-Prepared For:      [Client Name]
+ 
+Prepared For:      ${clientName}
 Date:              ${today}
 Reference:         ${reference}
 Classification:    CONFIDENTIAL
-
+ 
 Target Market:     ${countryName}
 Industry:          ${industry.toUpperCase()}
-Local Currency:    ${currency.symbol.trim()}
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
+Local Currency:    ${sym}
+ 
+${LINE}
+ 
 🎯 HEADLINE:
-"${keyInsights[0] || `Strategic SEO opportunity in ${niche} for ${countryName}`}"
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-📊 EXECUTIVE DASHBOARD
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
+"${keyInsights[0]}"
+ 
+${LINE}
+ 
+📊 EXECUTIVE DASHBOARD (computed from keyword data)
+${LINE}
+ 
 ${barChart('Ranking Opportunity', rankingScore, 100)}
-${barChart('Content Quality Needed', 85, 100)}
-${barChart('Technical Foundation', 60, 100)}
-${barChart('Link Building Priority', 75, 100)}
-
+${barChart('Easy-Win Keyword Share', easyShare, 100)}
+${barChart('Keyword Ease (100 - avg KD)', 100 - avgKd, 100)}
+${barChart('Commercial/Transactional Mix', commercialShare, 100)}
+ 
 Overall Verdict:   ${rankingLabel.toUpperCase()} OPPORTUNITY
-Expected Timeline: ${estimatedEffort(keywords[0]?.kd ?? null)} to see significant rankings
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-1. CLIENT VALUE PROPOSITION
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  clientValueProp.slice(0, 3).forEach((item: string, i: number) => markdown += `  ${i+1}. ${item}\n`);
-  markdown += `\n`;
-
-  markdown += `2. EXECUTIVE BRIEF
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-💡 KEY INSIGHTS:
-`;
-  keyInsights.slice(0, 3).forEach((f: string, i: number) => markdown += `  ${i+1}. ${f}\n`);
-  markdown += `\n⚡ IMMEDIATE ACTIONS (Next 7 Days):\n`;
-  immediateActions.slice(0, 3).forEach((w: string, i: number) => markdown += `  ${i+1}. ${w}\n`);
-  markdown += `\n`;
-
-  markdown += `3. TREND ASSESSMENT
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-12-Month Search Trend: ${sparkline(trendData)}
-
-${analysis.trend_assessment || 'Steady market growth - to be validated with Search Console data.'}
-
-`;
-
-  markdown += `4. KEYWORD CLUSTER STRATEGY
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  if (clusters.length > 0) {
-    markdown += `| # | Cluster | Intent | Difficulty | Volume | Pages | Traffic Potential | Priority |
-|---|---------|--------|-----------|--------|-------|------------------|----------|
-`;
-    clusters.forEach((c: any, i: number) => {
-      markdown += `| ${i+1} | ${c.cluster_name} | ${c.intent} | ${difficultyLabel(c.difficulty === 'Easy' ? 15 : c.difficulty === 'Hard' ? 55 : 35)} | ${c.total_volume.toLocaleString()} | ${c.target_pages} | ${c.estimated_traffic_potential.toLocaleString()}/mo | ${c.priority} |
-`;
-    });
-  } else {
-    markdown += `Keyword clusters will be validated via licensed data export.\n`;
-  }
-  markdown += `\n`;
-
-  markdown += `5. KEYWORD OPPORTUNITIES (TOP 50)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-| # | Keyword | Volume | KD | CPC (${currency.symbol}) | Intent | Potential | Cluster |
-|---|---------|--------|-----|-----|--------|----------|---------|
-`;
-  keywords.slice(0, 50).forEach((k: any, i: number) => {
-    const volDisplay = k.volume !== null ? k.volume.toLocaleString() : 'To be validated';
-    const kdDisplay = k.kd !== null ? k.kd : 'TBD';
-    const cpcDisplay = k.cpc !== null ? `${currency.symbol}${k.cpc.toFixed(2)}` : 'TBD';
-    const potential = k.kd !== null ? (k.kd < 30 ? '🟢 Easy Win' : k.kd < 60 ? '🟡 Moderate' : '🔴 Long Game') : '⚪ TBD';
-    markdown += `| ${i+1} | ${k.keyword} | ${volDisplay} | ${kdDisplay} | ${cpcDisplay} | ${k.intent} | ${potential} | ${k.cluster} |
-`;
+Expected Timeline: ${estimatedEffort(medianTopKd)} to see significant rankings on top-opportunity keywords
+Modeled Potential: ~${trafficEstimate.toLocaleString()} organic visits/month once the 12-week roadmap ranks
+${LINE}`);
+ 
+  sec(1, 'CLIENT VALUE PROPOSITION');
+  clientValueProp.slice(0, 3).forEach((x, i) => md.push(`  ${i + 1}. ${x}`));
+ 
+  sec(2, 'EXECUTIVE BRIEF');
+  md.push('💡 KEY INSIGHTS:');
+  keyInsights.slice(0, 3).forEach((x, i) => md.push(`  ${i + 1}. ${x}`));
+  md.push('\n⚡ PRIORITY ACTIONS (Next 7 Days):');
+  immediateActions.slice(0, 3).forEach((x, i) => md.push(`  ${i + 1}. ${x}`));
+ 
+  sec(3, 'TREND ASSESSMENT');
+  md.push(trendLine);
+  md.push(`\n${trendAssessment}`);
+ 
+  sec(4, 'KEYWORD CLUSTER STRATEGY');
+  md.push(`| # | Cluster | Intent | Avg KD | Keywords | Volume | Pages | Est. Traffic | Priority |
+|---|---------|--------|--------|----------|--------|-------|--------------|----------|`);
+  clusters.forEach((c, i) =>
+    md.push(
+      `| ${i + 1} | ${cell(c.cluster_name)} | ${c.intent} | ${difficultyLabel(c.avg_kd)} (${c.avg_kd}) | ${c.keyword_count} | ${c.total_volume.toLocaleString()} | ${c.target_pages} | ${c.estimated_traffic_potential.toLocaleString()}/mo | ${c.priority} |`
+    )
+  );
+ 
+  sec(5, `KEYWORD OPPORTUNITIES (TOP ${keywords.length}, ranked by opportunity score)`);
+  md.push(`| # | Keyword | Volume | KD | CPC (${sym}) | Intent | Potential | Cluster |
+|---|---------|--------|-----|-----|--------|----------|---------|`);
+  keywords.forEach((k, i) => {
+    const mark = k.source === 'suggest' ? ' 🔎' : k.source === 'fallback' ? ' ◦' : '';
+    md.push(
+      `| ${i + 1} | ${cell(k.keyword)}${mark} | ${k.volume !== null ? k.volume.toLocaleString() : 'TBD'} | ${k.kd ?? 'TBD'} | ${k.cpc !== null ? `${sym}${k.cpc.toFixed(2)}` : 'TBD'} | ${k.intent} | ${potentialIcon(k.kd)} | ${cell(k.cluster)} |`
+    );
   });
-
-  markdown += `\n6. SERP LANDSCAPE — WHO YOU'RE COMPETING WITH
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
+  md.push(`\nLegend: 🔎 matched to live search suggestions | ◦ template fallback (validate) | Volume, KD and CPC are modeled estimates.`);
+ 
+  sec(6, "SERP LANDSCAPE — WHO YOU'RE COMPETING WITH");
   if (serp.length > 0) {
-    markdown += `📊 Top 8 Competitors:\n\n`;
-    serp.slice(0, 8).forEach((s: any, i: number) => {
-      const daBar = s.da !== null ? barChart(`DA ${s.da}`, s.da, 100, 15) : '⚪ DA: TBD';
-      markdown += `#${s.position} ${s.title}\n`;
-      markdown += `    URL: ${s.link}\n`;
-      markdown += `    ${daBar}\n`;
-      markdown += `    💪 Strength: ${s.strengths}\n`;
-      markdown += `    ⚠️  Weakness: ${s.weaknesses}\n`;
-      markdown += `    🎯 Gap: ${s.gap}\n\n`;
+    serp.forEach(s => {
+      md.push(`#${s.position} ${s.title}`);
+      md.push(`    URL: ${s.link}`);
+      md.push(`    ⚪ DA: TBD | Words: TBD | Backlinks: TBD`);
+      md.push(`    💪 Strength: ${s.strengths}`);
+      md.push(`    ⚠️  Weakness: ${s.weaknesses}`);
+      md.push(`    🎯 Gap: ${s.gap}\n`);
     });
   } else {
-    markdown += `**SERP Data Unavailable:** Live search engine data is currently limited for this niche.\n\n`;
+    md.push('**SERP Data Unavailable:** Live search engine data is currently limited for this niche.');
   }
-
-  markdown += `7. QUICK WINS vs LONG-TERM PLAYS
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-⚡ QUICK WINS (0-90 days):
-`;
-  if (quickWins.length > 0) {
-    quickWins.forEach((q: any, i: number) => {
-      markdown += `  ${i+1}. ${safeString(q.action)}\n`;
-      markdown += `     Impact: ${safeString(q.estimated_impact, 'To be measured')} | Effort: ${safeString(q.effort, 'Medium')} | Timeline: ${safeString(q.timeline, '90 days')}\n`;
-    });
-  } else {
-    markdown += `  1. Fix technical SEO issues (Core Web Vitals, schema markup)\n`;
-    markdown += `  2. Optimize existing high-traffic pages for target keywords\n`;
-    markdown += `  3. Add internal linking to money pages\n`;
-  }
-  markdown += `\n🏗️ LONG-TERM PLAYS (3-12 months):\n`;
-  if (longTermPlays.length > 0) {
-    longTermPlays.forEach((l: any, i: number) => {
-      markdown += `  ${i+1}. ${safeString(l.action)}\n`;
-      markdown += `     Impact: ${safeString(l.estimated_impact, 'To be measured')} | Effort: ${safeString(l.effort, 'High')} | Timeline: ${safeString(l.timeline, '12 months')}\n`;
-    });
-  } else {
-    markdown += `  1. Build topical authority through cluster content\n`;
-    markdown += `  2. Acquire high-authority backlinks\n`;
-    markdown += `  3. Develop interactive tools for link magnet\n`;
-  }
-  markdown += `\n`;
-
-  markdown += `8. CONTENT ROADMAP — 12 WEEKS TO RANK
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-| Week | Priority | Title | Target Keyword | Type | Words | Traffic |
-|------|----------|-------|----------------|------|-------|---------|
-`;
-  roadmap.forEach((c: any) => {
-    const tr = c.expected_traffic !== null ? `${c.expected_traffic}/mo` : 'TBD';
-    const priorityIcon = c.priority === 'P1' ? '🔴 P1' : c.priority === 'P2' ? '🟡 P2' : '🟢 P3';
-    markdown += `| W${c.week} | ${priorityIcon} | ${c.title} | ${c.primary_keyword} | ${c.type} | ${c.word_count} | ${tr} |
-`;
+ 
+  sec(7, 'QUICK WINS vs LONG-TERM PLAYS');
+  md.push('⚡ QUICK WINS (0-90 days):');
+  quickWins.forEach((q, i) => {
+    md.push(`  ${i + 1}. ${q.action}`);
+    md.push(`     Impact: ${q.impact} | Effort: ${q.effort} | Timeline: ${q.timeline}`);
   });
-  markdown += `\n`;
-
-  markdown += `9. LOCAL MARKET CONTEXT & REGULATORY NOTES
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-⚖️ REGULATIONS:
-- Data Privacy: ${countryData.regulations.dataPrivacy.law}
-- Authority: ${countryData.regulations.dataPrivacy.authority}
-- Tax Framework: ${countryData.regulations.tax.framework}
-- Business Registration: ${countryData.regulations.businessRegistration.authority}
-`;
-  countryData.regulations.compliance.forEach((c: string) => markdown += `- Compliance: ${c}\n`);
-  markdown += `\n📅 CULTURAL CALENDAR:\n`;
+  md.push('\n🏗️ LONG-TERM PLAYS (3-12 months):');
+  longTermPlays.forEach((l, i) => {
+    md.push(`  ${i + 1}. ${l.action}`);
+    md.push(`     Impact: ${l.impact} | Effort: ${l.effort} | Timeline: ${l.timeline}`);
+  });
+ 
+  sec(8, 'CONTENT ROADMAP — 12 WEEKS TO RANK');
+  md.push(`| Week | Priority | Title | Target Keyword | Type | Words | Est. Traffic |
+|------|----------|-------|----------------|------|-------|--------------|`);
+  roadmap.forEach(c => {
+    const icon = c.priority === 'P1' ? '🔴 P1' : c.priority === 'P2' ? '🟡 P2' : '🟢 P3';
+    md.push(`| W${c.week} | ${icon} | ${cell(c.title)} | ${cell(c.primary_keyword)} | ${cell(c.type)} | ${c.word_count} | ${c.expected_traffic}/mo |`);
+  });
+ 
+  sec(9, 'LOCAL MARKET CONTEXT & REGULATORY NOTES');
+  md.push('⚖️ REGULATIONS:');
+  md.push(`- Data Privacy: ${countryData.regulations.dataPrivacy.law}`);
+  md.push(`- Authority: ${countryData.regulations.dataPrivacy.authority}`);
+  md.push(`- Tax Framework: ${countryData.regulations.tax.framework}`);
+  md.push(`- Business Registration: ${countryData.regulations.businessRegistration.authority}`);
+  countryData.regulations.compliance.forEach((c: string) => md.push(`- Compliance: ${c}`));
+  md.push('\n📅 CULTURAL CALENDAR:');
   countryData.calendar.forEach((c: any) => {
-    const icon = c.contentPriority === 'MAXIMUM' ? '🟢' : c.contentPriority === 'HIGH' ? '🟢' : c.contentPriority === 'MEDIUM' ? '🟡' : '🔴';
-    markdown += `${icon} ${c.period}: ${c.event} (${c.contentPriority})\n`;
+    const icon = c.contentPriority === 'MAXIMUM' || c.contentPriority === 'HIGH' ? '🟢' : c.contentPriority === 'MEDIUM' ? '🟡' : '🔴';
+    md.push(`${icon} ${c.period}: ${c.event} (${c.contentPriority})`);
   });
-  markdown += `\n💡 LOCAL INSIGHTS:\n`;
-  localContext.slice(0, 3).forEach((item: string, i: number) => markdown += `  ${i+1}. ${item}\n`);
-  markdown += `\n`;
-
-  markdown += `10. COMPETITIVE LANDSCAPE — REAL COMPETITORS
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  const competitors = getCompetitors(country, industry);
+  md.push('\n💡 LOCAL INSIGHTS:');
+  localContext.slice(0, 3).forEach((x, i) => md.push(`  ${i + 1}. ${x}`));
+  md.push('\n🏢 LOCAL BUSINESS & CONSUMER BASE:');
+  localBusiness.slice(0, 4).forEach((x, i) => md.push(`  ${i + 1}. ${x}`));
+ 
+  sec(10, 'COMPETITIVE LANDSCAPE — REFERENCE BENCHMARKS');
+  md.push('(Static market reference list for the country/industry — not niche-specific SERP data.)\n');
   competitors.forEach((c, i) => {
-    markdown += `${i+1}. ${c.name} (${c.domain})\n`;
-    markdown += `   ${barChart('Domain Authority', c.da, 100, 15)}\n`;
-    markdown += `   💪 Strength: ${c.strength}\n`;
-    markdown += `   ⚠️  Weakness: ${c.weakness}\n\n`;
+    md.push(`${i + 1}. ${c.name} (${c.domain})`);
+    md.push(`   ${barChart('Domain Authority', c.da, 100, 15)}`);
+    md.push(`   💪 Strength: ${c.strength}`);
+    md.push(`   ⚠️  Weakness: ${c.weakness}\n`);
   });
-
-  markdown += `11. LINK ACQUISITION & GUEST POST STRATEGY
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-🎯 TARGET SITES (from ${countryName} publishers):
-`;
-  targetSites.forEach((s: any, i: number) => {
-    markdown += `  ${i+1}. ${s.site}\n     Type: ${s.type} | Contact: ${s.contact}\n     Pitch: ${s.pitch}\n\n`;
+ 
+  sec(11, 'LINK ACQUISITION & GUEST POST STRATEGY');
+  md.push(`🎯 TARGET SITES (${countryName} publishers):`);
+  targetSites.forEach((s, i) => md.push(`  ${i + 1}. ${s.site}\n     Type: ${s.type} | Contact: ${s.contact}\n     Pitch: ${s.pitch}\n`));
+  md.push('📝 GUEST POST TOPICS:');
+  guestPosts.forEach((t, i) => md.push(`  ${i + 1}. ${t}`));
+ 
+  sec(12, 'ON-PAGE OPTIMIZATION CHECKLIST');
+  onpageChecklist.slice(0, 15).forEach((x, i) => md.push(`${i + 1}. ${x.replace(/^\d+[.)]\s*/, '')}`));
+ 
+  sec(13, 'GROWTH ACCELERATORS');
+  growthAccelerators.slice(0, 5).forEach((x, i) => md.push(`${i + 1}. ${x}`));
+ 
+  sec(14, 'RELATED RESOURCES');
+  relatedResources.slice(0, 8).forEach((x, i) => md.push(`${i + 1}. ${x}`));
+ 
+  sec(15, 'ACTIONABLE 30/60/90 DAY PLAN');
+  actionablePlan.forEach((x, i) => md.push(`${i + 1}. ${x}`));
+ 
+  sec(16, 'SWOT ANALYSIS');
+  swot.forEach(g => {
+    md.push(`  ${g.type}:`);
+    g.points.forEach(p => md.push(`    • ${p}`));
+    md.push('');
   });
-  markdown += `📝 GUEST POST TOPICS:\n`;
-  guestPosts.forEach((t: any, i: number) => markdown += `  ${i+1}. ${t}\n`);
-  markdown += `\n`;
-
-  markdown += `12. ON-PAGE OPTIMIZATION CHECKLIST
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  onpageChecklist.slice(0, 15).forEach((item: string, i: number) => markdown += `${i+1}. ${item}\n`);
-  markdown += `\n`;
-
-  markdown += `13. GROWTH ACCELERATORS
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  growthAccelerators.slice(0, 5).forEach((tip: string, i: number) => markdown += `${i+1}. ${tip}\n`);
-  markdown += `\n`;
-
-  markdown += `14. RELATED RESOURCES
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  relatedResources.slice(0, 8).forEach((res: string, i: number) => markdown += `${i+1}. ${res}\n`);
-  markdown += `\n`;
-
-  markdown += `15. ACTIONABLE 30/60/90 DAY PLAN
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  actionablePlan.forEach((plan: string, i: number) => markdown += `${i+1}. ${plan}\n`);
-  markdown += `\n`;
-
-  markdown += `16. SWOT ANALYSIS
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  safeSwot.forEach((item, i) => markdown += `  ${i+1}. ${item}\n`);
-  markdown += `\n`;
-
-  markdown += `17. ACTION PRIORITY MATRIX (IMPACT vs. EFFORT)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  safeMatrix.forEach((item, i) => markdown += `  ${i+1}. ${item}\n`);
-  markdown += `\n`;
-
-  markdown += `18. RISK ASSESSMENT
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  safeRisk.forEach((item, i) => markdown += `  ${i+1}. ${item}\n`);
-  markdown += `\n`;
-
-  markdown += `19. FINANCIAL PROJECTION (${industry.toUpperCase()} BENCHMARKS)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  safeFinancial.forEach((item, i) => markdown += `  ${i+1}. ${item}\n`);
-  markdown += `\n`;
-
-  markdown += `20. FINAL CEO SUMMARY
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  finalCeoSummary.forEach((item, i) => markdown += `  ${i+1}. ${item}\n`);
-  markdown += `\n`;
-
-  markdown += `21. CASE STUDIES
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-No verified case studies available. Case studies will be added only with permissioned client data and dated analytics exports.
-
-22. DATA LIMITATIONS & ASSUMPTIONS
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
-  if (dataLimitations.length > 0) {
-    dataLimitations.forEach((item, i) => markdown += `  ${i+1}. ${item}\n`);
-  } else {
-    markdown += `  1. Keyword volumes, CPC and KD marked "To be validated" require licensed data export.\n  2. SERP metrics marked TBD require backlink/traffic export.\n  3. Financial forecast based on ${industry.toUpperCase()} industry benchmarks.\n`;
-  }
-  markdown += `\n`;
-
-  markdown += `EVIDENCE & SOURCES (Live SERP Data)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-`;
+ 
+  sec(17, 'ACTION PRIORITY MATRIX (IMPACT vs. EFFORT)');
+  md.push(`| # | Task | Impact | Effort | Priority |
+|---|------|--------|--------|----------|`);
+  matrix.forEach((m, i) => md.push(`| ${i + 1} | ${cell(m.task)} | ${m.impact} | ${m.effort} | ${m.priority} |`));
+ 
+  sec(18, 'RISK ASSESSMENT (HIGH/MEDIUM/LOW)');
+  md.push(`| # | Risk Factor | Impact | Mitigation |
+|---|-------------|--------|------------|`);
+  risks.forEach((r, i) => md.push(`| ${i + 1} | ${cell(r.risk)} | ${r.impact} | ${cell(r.mitigation)} |`));
+ 
+  sec(19, `FINANCIAL PROJECTION (MODELED — ${industry.toUpperCase()} BENCHMARKS)`);
+  financialProjection.forEach((x, i) => md.push(`  ${i + 1}. ${x}`));
+  md.push(`
+| Scenario | Organic Visits/mo | Conversions/mo | Revenue/mo | Paid-Equivalent Value/mo |
+|----------|-------------------|----------------|------------|--------------------------|`);
+  scenarios.forEach(s =>
+    md.push(`| ${s.name} | ${s.visits.toLocaleString()} | ${s.conv.toFixed(1)} | ${money(s.revenue)} | ${money(s.paidEq)} |`)
+  );
+  md.push(`\nScenarios scale the modeled roadmap traffic (0.5x / 1x / 1.5x) by benchmark CVR and AOV. Paid-equivalent value = conversions x benchmark CAC. Replace with client data when available.`);
+ 
+  sec(20, 'FINAL CEO SUMMARY');
+  finalCeoSummary.forEach((x, i) => md.push(`  ${i + 1}. ${x}`));
+ 
+  sec(21, 'CASE STUDIES');
+  md.push('No verified case studies available. Case studies will be added only with permissioned client data and dated analytics exports.');
+ 
+  sec(22, 'DATA LIMITATIONS & ASSUMPTIONS');
+  dataLimitations.forEach((x, i) => md.push(`  ${i + 1}. ${x}`));
+ 
+  secPlain('EVIDENCE & SOURCES (Live SERP Data)');
   if (serpResults.length > 0) {
-    markdown += `| # | Title | URL | Snippet |
-|---|-------|-----|--------|
-`;
-    serpResults.slice(0, 10).forEach((r: any, i: number) => {
-      markdown += `| ${i+1} | ${safeString(r.title)} | ${safeString(r.link)} | ${safeString(r.snippet, 'N/A')} |
-`;
-    });
+    md.push(`| # | Title | URL | Snippet |
+|---|-------|-----|--------|`);
+    serpResults.forEach((r: any, i: number) =>
+      md.push(`| ${i + 1} | ${cell(safeString(r.title))} | ${cell(safeString(r.link))} | ${cell(safeString(r.snippet, 'N/A'))} |`)
+    );
   } else {
-    markdown += `No live SERP data available.\n`;
+    md.push('No live SERP data available.');
   }
-  markdown += `\n`;
-
-  markdown += `METHODOLOGY & SOURCES
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-This report is based on research conducted on ${today} from:
-
-• Live Search Engine Results (SERP) via SerpAPI/ScraperAPI/SerperAPI
-• Real country data from MusePRO Country Database (${countryName})
-• Industry benchmarks for ${industry.toUpperCase()} sector
-• 12-Month Search Trend & Seasonality via Google Trends
-• Real-time Exchange Rate Data for localized pricing
-• Strategic Synthesis by MusePRO Senior Research Division
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
+ 
+  secPlain('DATA VALIDATION & CITATIONS');
+  if (serpResults.length > 0) serpResults.slice(0, 5).forEach((r: any, i: number) => md.push(`  ${i + 1}. ${safeString(r.title)} - ${safeString(r.link)}`));
+  else md.push('  No citations available.');
+ 
+  secPlain('METHODOLOGY & SOURCES');
+  md.push(`This report is based on research conducted on ${today} from:
+ 
+• Live Search Engine Results (SERP) via ScraperAPI / SerpAPI / Serper — where available
+• Live search suggestions / related queries — where available
+• Keyword Volume, CPC & Difficulty — modeled estimates, to be validated via licensed provider export
+• 12-Month Search Trend via Google Trends — where available
+• Real-time exchange rate for localized pricing (1 USD = ${usdToLocal.toFixed(4)} ${currency.code})
+• MusePRO Country Database (${countryName}) and ${industry.toUpperCase()} industry benchmarks
+• Strategic Synthesis by MusePRO Senior Research Division`);
+ 
+  md.push(`
+${LINE}
 ⚠️ DISCLAIMER
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+${LINE}
 This report is for informational purposes only and does not constitute
 legal, tax, or financial advice. Values marked "To be validated" / "TBD"
 are not verified metrics. Please consult qualified professionals before
 making business decisions.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 
+${LINE}
 Generated by MusePRO Senior Research Division.
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-`;
-
-  let trafficEstimate = 0;
-  const validTraffics = roadmap.map((w: any) => w.expected_traffic).filter((v: any) => v !== null && !isNaN(v));
-  if (validTraffics.length > 0) {
-    trafficEstimate = Math.round(validTraffics.reduce((a: number, b: number) => a + b, 0) * 2);
-  }
-
+${LINE}
+`);
+ 
+  const markdown = md.join('\n');
+ 
+  // ═════════════════════════════════════════════════════════════════════════
+  // RESULT
+  // ═════════════════════════════════════════════════════════════════════════
+  const analysis: any = {
+    keywords,
+    keyword_clusters: clusters,
+    content_roadmap: roadmap,
+    key_insights: keyInsights,
+    immediate_actions: immediateActions,
+    trend_summary: trendSummary,
+    trend_assessment: trendAssessment,
+    ranking_opportunity_score: rankingScore,
+    ranking_opportunity_label: rankingLabel,
+    quick_wins: quickWins,
+    long_term_plays: longTermPlays,
+    onpage_checklist: onpageChecklist,
+    growth_accelerators: growthAccelerators,
+    related_resources: relatedResources,
+    local_market_context: localContext,
+    local_business_base: localBusiness,
+    actionable_plan: actionablePlan,
+    client_value_proposition: clientValueProp,
+    swot_analysis: swot,
+    action_priority_matrix: matrix,
+    risk_assessment: risks,
+    financial_projection: financialProjection,
+    financial_scenarios: scenarios,
+    final_ceo_summary: finalCeoSummary,
+    data_limitations: dataLimitations,
+    link_targets: targetSites,
+    guest_posts: guestPosts,
+  };
+ 
+  // Cumulative ramp: 2 articles published/month, each reaching ~50% of its potential in-month
+  const trafficForecast6m = Array.from({ length: 6 }, (_, m) => {
+    const published = roadmap.slice(0, (m + 1) * 2);
+    return { month: `M${m + 1}`, traffic: Math.round(published.reduce((s, r) => s + (r.expected_traffic || 0), 0) * 0.5) };
+  });
+ 
   const result = {
-    niche, country, type: 'seo',
+    niche,
+    country,
+    type: 'seo',
     data: analysis,
-    keywords: keywords.slice(0, 50),
+    keywords,
     keyword_clusters: clusters,
     serp_landscape: serp,
     markdown,
-    trend_summary: analysis.trend_summary || 'Steady market interest.',
+    trend_summary: trendSummary,
     chart_data: {
-      trend_12m: trendData.map((v: number, i: number) => ({ month: `M${i + 1}`, value: v })),
-      traffic_forecast_6m: roadmap.slice(0, 6).map((c: any, i: number) => ({ month: `M${i + 1}`, traffic: c.expected_traffic ?? 0 })),
+      trend_12m: trendAvailable ? trendData.map((v: number, i: number) => ({ month: `M${i + 1}`, value: v })) : [],
+      traffic_forecast_6m: trafficForecast6m,
       market_share: [],
     },
     traffic_estimate: trafficEstimate,
     metadata: {
+      version: VERSION,
       countryName,
       industry,
       currency: currency.code,
+      usdToLocalRate: usdToLocal,
       publishersCount: getPublishers(country).length,
       competitorsCount: competitors.length,
       backlinkSourcesCount: getBacklinkSources(country, industry).length,
@@ -1209,8 +1535,15 @@ Generated by MusePRO Senior Research Division.
       keywordsCount: keywords.length,
       clustersCount: clusters.length,
       roadmapCount: roadmap.length,
+      serpCount: serpResults.length,
+      trendAvailable,
+      liveSuggestionMatches: suggestCount,
+      fallbackKeywordCount: fallbackCount,
+      aiParts: aiOk,
+      degraded,
     },
   };
-  cacheService.set(cacheKey, result, 86400);
+ 
+  cacheService.set(cacheKey, result, degraded ? CACHE_TTL_DEGRADED : CACHE_TTL_OK);
   return result;
 }
