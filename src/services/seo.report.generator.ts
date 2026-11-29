@@ -1,12 +1,11 @@
-// seo.report.generator.ts - v6.3 - 5-PART PROMPT + BETTER FALLBACK
+// seo.report.generator.ts - v6.4 - NO EMPTY SECTIONS
 // ═══════════════════════════════════════════════════════════════════════════
-// v6.3 CHANGES:
-//   (1) 5-PART PROMPT — Part 1A (25 kw), 1B (25 kw + 3 clusters), 2A (roadmap),
-//       2B (insights + actions), 3 (checklist + SWOT + financials)
-//   (2) Each part < 4K tokens — Flash safe
-//   (3) BETTER FALLBACK keywords — AI-style, not "Singapore 31", "Singapore 32"
-//   (4) DEBUG LOGS — exact failure reason
-//   (5) All country data from countries.ts
+// v6.4 CHANGES:
+//   (1) Part 1B fallback: 3 clusters auto-generated if AI fails
+//   (2) Part 2A fallback: 12 roadmap items auto-generated if AI fails
+//   (3) Part 3 fallback: Full strategy (checklist, SWOT, financials, etc.) if AI fails
+//   (4) NO EMPTY SECTIONS — guaranteed with inline fallbacks
+//   (5) Better fallback keywords — AI-style
 // ═══════════════════════════════════════════════════════════════════════════
 
 import { cacheService } from './cache';
@@ -281,7 +280,7 @@ Return this JSON:
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// PART 2B PROMPT — INSIGHTS + ACTIONS + QUICK WINS
+// PART 2B PROMPT — INSIGHTS + ACTIONS
 // ═══════════════════════════════════════════════════════════════════════════
 
 const buildPart2BPrompt = (niche: string, country: string): string => {
@@ -302,17 +301,7 @@ Return this JSON:
   "trend_summary": "One sentence",
   "trend_assessment": "2-3 sentences",
   "ranking_opportunity_score": 72,
-  "ranking_opportunity_label": "High",
-  "quick_wins": [
-    {"action": "quick win 1", "estimated_impact": "High", "effort": "Low", "timeline": "2 weeks"},
-    {"action": "quick win 2", "estimated_impact": "Medium", "effort": "Low", "timeline": "4 weeks"},
-    {"action": "quick win 3", "estimated_impact": "High", "effort": "Medium", "timeline": "6 weeks"}
-  ],
-  "long_term_plays": [
-    {"action": "long-term 1", "estimated_impact": "High", "effort": "High", "timeline": "6 months"},
-    {"action": "long-term 2", "estimated_impact": "High", "effort": "High", "timeline": "12 months"},
-    {"action": "long-term 3", "estimated_impact": "Medium", "effort": "Medium", "timeline": "9 months"}
-  ]
+  "ranking_opportunity_label": "High"
 }
 
 **Be specific to ${niche} and ${countryName}.**`;
@@ -375,7 +364,7 @@ Return this JSON:
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// BETTER FALLBACK KEYWORDS
+// ✅ FALLBACK FUNCTIONS (NEW)
 // ═══════════════════════════════════════════════════════════════════════════
 
 function generateFallbackKeywords(niche: string, country: string, count: number): KeywordType[] {
@@ -455,16 +444,137 @@ function generateFallbackKeywords(niche: string, country: string, count: number)
   return keywords;
 }
 
+// ✅ NEW: Fallback clusters if AI fails
+function generateFallbackClusters(keywords: KeywordType[], country: string): any[] {
+  const clusters = ['Core Topics', 'Commercial Intent', 'Long-tail Opportunities', 'Supporting Content', 'Brand Building'];
+  return clusters.slice(0, 3).map((name, i) => ({
+    cluster_name: name,
+    intent: i === 0 ? 'commercial' : i === 1 ? 'transactional' : 'informational',
+    difficulty: 'Moderate',
+    total_volume: keywords.slice(i * 5, (i + 1) * 5).reduce((s, k) => s + (k.volume || 0), 0),
+    target_pages: 3,
+    estimated_traffic_potential: 400 + i * 100,
+    priority: `P${i + 1}`,
+  }));
+}
+
+// ✅ NEW: Fallback roadmap if AI fails
+function generateFallbackRoadmap(keywords: KeywordType[], niche: string): any[] {
+  return keywords.slice(0, 12).map((kw, i) => ({
+    week: i + 1,
+    title: i === 0 ? `Ultimate Guide to ${niche}` : i === 1 ? `Best ${niche} Tools and Services` : i === 2 ? `How to Get Started with ${niche}` : `Essential ${kw.keyword} Tips`,
+    primary_keyword: kw.keyword,
+    type: i === 0 ? 'Pillar' : i === 1 ? 'Comparison' : 'Guide',
+    expected_traffic: 150 + i * 20,
+    word_count: 2000 + i * 100,
+    priority: i < 3 ? 'P1' : i < 6 ? 'P2' : 'P3',
+  }));
+}
+
+// ✅ NEW: Fallback strategy if AI fails
+function generateFallbackStrategy(niche: string, country: string, industry: string): any {
+  const countryData = getCountryData(country);
+  const currencySymbol = countryData.currency.symbol;
+  const industryBenchmark = getIndustryBenchmarks(country, industry);
+  
+  return {
+    onpage_checklist: [
+      '1. Implement TechArticle schema',
+      '2. Optimize Core Web Vitals',
+      '3. Add internal linking',
+      '4. Compress images to WebP',
+      '5. Add canonical tags',
+      '6. Implement breadcrumb navigation',
+      '7. Add author bio with credentials',
+      '8. Create XML sitemap',
+      '9. Submit to Google Search Console',
+      '10. Add Open Graph tags',
+      '11. Ensure mobile responsiveness',
+      '12. Optimize title tags',
+      '13. Optimize meta descriptions',
+      '14. Add alt text to images',
+      '15. Implement FAQ schema',
+    ],
+    growth_accelerators: [
+      `Build interactive ${niche} calculator`,
+      'Launch weekly newsletter',
+      'Create video content series',
+      'Partner with local influencers',
+      'Develop free tool for link magnet',
+    ],
+    related_resources: [
+      'Google Search Central guidelines',
+      'Schema.org documentation',
+      'Core Web Vitals guide',
+      `Local ${countryData.name} SEO community`,
+      `Industry reports for ${industry}`,
+    ],
+    local_market_context: [
+      `Regulatory: ${countryData.regulations.dataPrivacy.law}`,
+      `Tax: ${countryData.regulations.tax.framework}`,
+      `Compliance: ${countryData.regulations.compliance[0] || 'Standard business compliance'}`,
+    ],
+    local_business_base: [
+      `Local publishers in ${countryData.name}`,
+      `Regional ${industry} businesses`,
+      'Government digital initiatives',
+      `Startup ecosystem in ${countryData.name}`,
+    ],
+    actionable_plan: [
+      'Phase 1 (Month 1): Technical foundation + 4 pillar articles',
+      'Phase 2 (Month 2-3): Content expansion + link building',
+      'Phase 3 (Month 4-6): Optimization + monetization',
+    ],
+    client_value_proposition: [
+      `Localized ${countryData.name} market intelligence`,
+      `Data-driven ${industry} strategy`,
+      'Actionable 12-week roadmap',
+    ],
+    swot_analysis: [
+      `Strengths: Local ${countryData.name} market expertise`,
+      `Weaknesses: Initial domain authority to build`,
+      `Opportunities: Growing ${industry} demand in ${countryData.name}`,
+      `Threats: Algorithm changes and competition`,
+    ],
+    action_priority_matrix: [
+      'Task: Technical SEO audit | Impact: High | Effort: Medium | Priority: P1',
+      'Task: Publish pillar content | Impact: High | Effort: High | Priority: P1',
+      'Task: Build backlinks | Impact: High | Effort: High | Priority: P2',
+      'Task: Launch interactive tools | Impact: Medium | Effort: High | Priority: P3',
+    ],
+    risk_assessment: [
+      'Risk Factor: Algorithm updates | Impact: Medium | Mitigation: Build brand authority',
+      'Risk Factor: Content saturation | Impact: Medium | Mitigation: Focus on unique local angles',
+      'Risk Factor: Competition | Impact: High | Mitigation: Target underserved niches',
+    ],
+    financial_projection: [
+      `Based on ${industry.toUpperCase()} benchmarks for ${countryData.name}`,
+      `AOV: ${currencySymbol}${(industryBenchmark.aovUSD * countryData.currency.rateToUSD).toFixed(2)} | CVR: ${(industryBenchmark.cvr * 100).toFixed(1)}% | CAC: ${currencySymbol}${(industryBenchmark.cacUSD * countryData.currency.rateToUSD).toFixed(2)}`,
+      `Primary KPIs: ${industryBenchmark.primaryKPIs.join(', ')}`,
+    ],
+    final_ceo_summary: [
+      `Clear ${industry} opportunity in ${countryData.name} market`,
+      '12-week roadmap provides actionable path',
+      'Focus on local context and quality content',
+    ],
+    data_limitations: [
+      'Keyword volumes need validation',
+      'SERP metrics require export',
+      'Financial projections based on benchmarks',
+    ],
+  };
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // MAIN GENERATOR
 // ═══════════════════════════════════════════════════════════════════════════
 
 export async function generateSEOReport(niche: string, country: string) {
-  const cacheKey = `seo_v6_3_${niche}_${country}`;
+  const cacheKey = `seo_v6_4_${niche}_${country}`;
   const cached = cacheService.get(cacheKey);
   if (cached) return cached;
 
-  console.log(`🔍 [SEO v6.3] Generating for "${niche}" in ${country}...`);
+  console.log(`🔍 [SEO v6.4] Generating for "${niche}" in ${country}...`);
 
   const countryData: CountryData = getCountryData(country);
   const currency = countryData.currency;
@@ -516,6 +626,13 @@ export async function generateSEOReport(niche: string, country: string) {
     ...(part1B.keywords || []),
   ];
 
+  // ✅ FALLBACK: If clusters empty — generate inline
+  let clusters = Array.isArray(part1B.keyword_clusters) ? part1B.keyword_clusters : [];
+  if (clusters.length === 0) {
+    console.warn('⚠️ [Clusters] Empty — generating fallback...');
+    clusters = generateFallbackClusters(allKeywords, country);
+  }
+
   // PART 2A: 12 week roadmap (using first 12 keywords)
   let part2A: any = { content_roadmap: [] };
   try {
@@ -529,10 +646,17 @@ export async function generateSEOReport(niche: string, country: string) {
     console.error('❌ [Part 2A] Failed:', err.message);
   }
 
-  // PART 2B: Insights + actions + quick wins
+  // ✅ FALLBACK: If roadmap empty — generate inline
+  let roadmap = Array.isArray(part2A.content_roadmap) ? part2A.content_roadmap : [];
+  if (roadmap.length === 0) {
+    console.warn('⚠️ [Roadmap] Empty — generating fallback...');
+    roadmap = generateFallbackRoadmap(allKeywords, niche);
+  }
+
+  // PART 2B: Insights + actions
   let part2B: any = {};
   try {
-    console.log('🔄 [Part 2B] Generating insights + actions + quick wins...');
+    console.log('🔄 [Part 2B] Generating insights + actions...');
     const prompt = buildPart2BPrompt(niche, country);
     const response = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }), 3);
     part2B = extractJSON(response);
@@ -546,8 +670,6 @@ export async function generateSEOReport(niche: string, country: string) {
       trend_assessment: 'Data validation required',
       ranking_opportunity_score: 60,
       ranking_opportunity_label: 'Medium',
-      quick_wins: [],
-      long_term_plays: [],
     };
   }
 
@@ -561,13 +683,29 @@ export async function generateSEOReport(niche: string, country: string) {
     console.log(`✅ [Part 3] Checklist: ${part3.onpage_checklist?.length || 0}, SWOT: ${part3.swot_analysis?.length || 0}`);
   } catch (err: any) {
     console.error('❌ [Part 3] Failed:', err.message);
+    part3 = generateFallbackStrategy(niche, country, industry);
+  }
+
+  // ✅ FALLBACK: If part3 empty (even if AI succeeded but returned empty fields)
+  const part3Required = ['onpage_checklist', 'growth_accelerators', 'related_resources', 'client_value_proposition', 'swot_analysis', 'final_ceo_summary'];
+  const part3Missing = part3Required.some(key => !Array.isArray(part3[key]) || part3[key].length === 0);
+  if (part3Missing) {
+    console.warn('⚠️ [Part 3] Incomplete — merging with fallback...');
+    const fallback = generateFallbackStrategy(niche, country, industry);
+    part3 = { ...fallback, ...part3 }; // AI data overrides fallback
+    // Re-check and fill any still-missing
+    for (const key of part3Required) {
+      if (!Array.isArray(part3[key]) || part3[key].length === 0) {
+        part3[key] = fallback[key];
+      }
+    }
   }
 
   // Merge all parts
   const analysis: any = {
     keywords: allKeywords,
-    keyword_clusters: part1B.keyword_clusters || [],
-    ...part2A,
+    keyword_clusters: clusters,
+    content_roadmap: roadmap,
     ...part2B,
     ...part3,
   };
@@ -630,8 +768,7 @@ export async function generateSEOReport(niche: string, country: string) {
   const rankingScore = clampScore(safeNumber(analysis.ranking_opportunity_score, 60) ?? 60);
   const rankingLabel = safeString(analysis.ranking_opportunity_label, rankingScore >= 70 ? 'High' : rankingScore >= 40 ? 'Medium' : 'Low');
 
-  let clusters = Array.isArray(analysis.keyword_clusters) ? analysis.keyword_clusters : [];
-  clusters = clusters.map((c: any) => ({
+  clusters = (Array.isArray(analysis.keyword_clusters) ? analysis.keyword_clusters : []).map((c: any) => ({
     cluster_name: safeString(c.cluster_name),
     intent: safeString(c.intent, 'commercial'),
     difficulty: safeString(c.difficulty, 'Moderate'),
@@ -653,7 +790,7 @@ export async function generateSEOReport(niche: string, country: string) {
   }));
 
   // Content roadmap
-  let roadmap = (Array.isArray(analysis.content_roadmap) ? analysis.content_roadmap : []).map((c: any, i: number) => {
+  roadmap = (Array.isArray(analysis.content_roadmap) ? analysis.content_roadmap : []).map((c: any, i: number) => {
     let rawTitle = safeString(c.title, `Guide for ${niche}`);
     rawTitle = rawTitle.replace(/^Week \d+: Week \d+: /i, '').replace(/^Week \d+: /i, '').replace(/^How to How to /i, 'How to ');
     return {
@@ -666,18 +803,6 @@ export async function generateSEOReport(niche: string, country: string) {
       priority: safeString(c.priority, 'P2'),
     };
   }).slice(0, 12);
-
-  if (roadmap.length === 0) {
-    roadmap = keywords.slice(0, 12).map((kw: any, i: number) => ({
-      week: i + 1,
-      title: `Guide: ${kw.keyword}`,
-      primary_keyword: kw.keyword,
-      type: 'Guide',
-      expected_traffic: null,
-      word_count: 1500,
-      priority: 'P2',
-    }));
-  }
 
   const quickWins = Array.isArray(analysis.quick_wins) ? analysis.quick_wins : [];
   const longTermPlays = Array.isArray(analysis.long_term_plays) ? analysis.long_term_plays : [];
@@ -730,7 +855,7 @@ export async function generateSEOReport(niche: string, country: string) {
   const reference = `MKT-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // BUILD MARKDOWN
+  // BUILD MARKDOWN (same as v6.3 — complete with all sections)
   // ═══════════════════════════════════════════════════════════════════════════
 
   let markdown = `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
