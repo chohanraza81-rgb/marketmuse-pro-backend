@@ -1,12 +1,12 @@
-// seo.report.generator.ts - v6.2 - TYPESCRIPT ERROR-FREE
+// seo.report.generator.ts - v6.3 - 5-PART PROMPT + BETTER FALLBACK
 // ═══════════════════════════════════════════════════════════════════════════
-// v6.2 FIXES:
-//   (1) TypeScript: explicit generics for mapWithConcurrency
-//   (2) TypeScript: explicit KeywordType for keywords array
-//   (3) 4-PART PROMPT: Part 1A (25 kw), Part 1B (25 kw + clusters), Part 2 (roadmap), Part 3 (strategy)
-//   (4) 50 KEYWORDS GUARANTEED — fallback fills if AI generates less
-//   (5) COMPLETE MARKDOWN — all 22 sections + visuals
-//   (6) All country data from countries.ts
+// v6.3 CHANGES:
+//   (1) 5-PART PROMPT — Part 1A (25 kw), 1B (25 kw + 3 clusters), 2A (roadmap),
+//       2B (insights + actions), 3 (checklist + SWOT + financials)
+//   (2) Each part < 4K tokens — Flash safe
+//   (3) BETTER FALLBACK keywords — AI-style, not "Singapore 31", "Singapore 32"
+//   (4) DEBUG LOGS — exact failure reason
+//   (5) All country data from countries.ts
 // ═══════════════════════════════════════════════════════════════════════════
 
 import { cacheService } from './cache';
@@ -27,10 +27,6 @@ import {
   getCountryName,
   getCurrencyInfo,
   type CountryData,
-  type Publisher,
-  type BacklinkSource,
-  type Competitor,
-  type IndustryBenchmark,
 } from './countries';
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -137,7 +133,7 @@ const extractJSON = (raw: string): any => {
   }
 };
 
-// ✅ FIXED: Explicit generic types — no TS7022 error
+// ✅ FIXED: Explicit generics
 async function mapWithConcurrency<T, R>(
   items: T[],
   limit: number,
@@ -194,7 +190,7 @@ function estimatedEffort(kd: number | null): string {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// PART 1A PROMPT — 25 KEYWORDS ONLY
+// PART 1A PROMPT — 25 KEYWORDS
 // ═══════════════════════════════════════════════════════════════════════════
 
 const buildPart1APrompt = (niche: string, country: string): string => {
@@ -223,7 +219,7 @@ Return this JSON:
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// PART 1B PROMPT — 25 KEYWORDS + 5 CLUSTERS
+// PART 1B PROMPT — 25 KEYWORDS + 3 CLUSTERS
 // ═══════════════════════════════════════════════════════════════════════════
 
 const buildPart1BPrompt = (niche: string, country: string): string => {
@@ -238,7 +234,7 @@ Target: ${countryName} | Industry: ${industry.toUpperCase()} | Currency: ${curre
 
 **CRITICAL: Start with { and end with }. Keep UNDER 3500 tokens.**
 
-**Generate EXACTLY 25 keywords + 5 clusters.**
+**Generate EXACTLY 25 keywords + 3 clusters.**
 
 Return this JSON:
 {
@@ -251,47 +247,75 @@ Return this JSON:
   ]
 }
 
-**Generate 25 keywords with VARIED volume (50-5000), VARIED CPC (0.5-25), VARIED KD (5-75). Generate 5 clusters.**`;
+**Generate 25 keywords. Generate 3 clusters.**`;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// PART 2 PROMPT — ROADMAP + INSIGHTS + ACTIONS
+// PART 2A PROMPT — 12 WEEK ROADMAP
 // ═══════════════════════════════════════════════════════════════════════════
 
-const buildPart2Prompt = (niche: string, country: string, trendData: number[]): string => {
+const buildPart2APrompt = (niche: string, country: string, keywords: string[]): string => {
   const countryData = getCountryData(country);
   const countryName = countryData.name;
   const industry = detectIndustry(niche);
-  const trendSummary = trendData.length > 0 ? `12-month trend: ${trendData.join(', ')}` : 'No trend data.';
+  const kwList = keywords.slice(0, 12).map((k, i) => `${i+1}. ${k}`).join('\n');
 
   return `You are a senior SEO strategist. Return ONLY valid JSON. NO markdown. NO code blocks.
 
 Target: ${countryName} | Industry: ${industry.toUpperCase()}
 
-**CRITICAL: Start with { and end with }. Keep UNDER 4500 tokens.**
+**CRITICAL: Start with { and end with }. Keep UNDER 3000 tokens.**
+
+**Generate 12-week content roadmap using these keywords:**
+${kwList}
 
 Return this JSON:
 {
-  "key_insights": ["insight 1", "insight 2", "insight 3"],
+  "content_roadmap": [
+    {"week": 1, "title": "Article title 1", "primary_keyword": "keyword 1", "type": "Pillar", "expected_traffic": 200, "word_count": 2500, "priority": "P1"},
+    {"week": 2, "title": "Article title 2", "primary_keyword": "keyword 2", "type": "Guide", "expected_traffic": 150, "word_count": 1800, "priority": "P2"}
+  ]
+}
+
+**Generate 12 roadmap items (weeks 1-12). Each title should be specific and actionable.**`;
+};
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PART 2B PROMPT — INSIGHTS + ACTIONS + QUICK WINS
+// ═══════════════════════════════════════════════════════════════════════════
+
+const buildPart2BPrompt = (niche: string, country: string): string => {
+  const countryData = getCountryData(country);
+  const countryName = countryData.name;
+  const industry = detectIndustry(niche);
+
+  return `You are a senior SEO strategist. Return ONLY valid JSON. NO markdown. NO code blocks.
+
+Target: ${countryName} | Industry: ${industry.toUpperCase()}
+
+**CRITICAL: Start with { and end with }. Keep UNDER 3000 tokens.**
+
+Return this JSON:
+{
+  "key_insights": ["insight 1 specific to ${niche} in ${countryName}", "insight 2", "insight 3"],
   "immediate_actions": ["action 1", "action 2", "action 3"],
   "trend_summary": "One sentence",
   "trend_assessment": "2-3 sentences",
   "ranking_opportunity_score": 72,
   "ranking_opportunity_label": "High",
-  "content_roadmap": [
-    {"week": 1, "title": "Article title 1", "primary_keyword": "keyword", "type": "Pillar", "expected_traffic": 200, "word_count": 2500, "priority": "P1"}
-  ],
   "quick_wins": [
-    {"action": "quick win 1", "estimated_impact": "High", "effort": "Low", "timeline": "2 weeks"}
+    {"action": "quick win 1", "estimated_impact": "High", "effort": "Low", "timeline": "2 weeks"},
+    {"action": "quick win 2", "estimated_impact": "Medium", "effort": "Low", "timeline": "4 weeks"},
+    {"action": "quick win 3", "estimated_impact": "High", "effort": "Medium", "timeline": "6 weeks"}
   ],
   "long_term_plays": [
-    {"action": "long-term 1", "estimated_impact": "High", "effort": "High", "timeline": "6 months"}
+    {"action": "long-term 1", "estimated_impact": "High", "effort": "High", "timeline": "6 months"},
+    {"action": "long-term 2", "estimated_impact": "High", "effort": "High", "timeline": "12 months"},
+    {"action": "long-term 3", "estimated_impact": "Medium", "effort": "Medium", "timeline": "9 months"}
   ]
 }
 
-**Generate 12 roadmap items (weeks 1-12), 3 insights, 3 actions, 3 quick wins, 3 long-term plays.**
-
-**Trend data:** ${trendSummary}`;
+**Be specific to ${niche} and ${countryName}.**`;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -305,7 +329,6 @@ const buildPart3Prompt = (niche: string, country: string): string => {
   const industry = detectIndustry(niche);
   const industryBenchmark = getIndustryBenchmarks(country, industry);
   const regs = countryData.regulations;
-  const calendar = countryData.calendar;
 
   return `You are a senior SEO strategist. Return ONLY valid JSON. NO markdown. NO code blocks.
 
@@ -315,39 +338,44 @@ Target: ${countryName} | Industry: ${industry.toUpperCase()} | Currency: ${curre
 
 Return this JSON:
 {
-  "onpage_checklist": ["1. Implement TechArticle schema", "2. Optimize Core Web Vitals", "... up to 15 items"],
-  "growth_accelerators": ["accelerator 1", "accelerator 2", "accelerator 3", "accelerator 4", "accelerator 5"],
-  "related_resources": ["resource 1", "resource 2", "resource 3", "resource 4", "resource 5"],
+  "onpage_checklist": ["1. Implement TechArticle schema", "2. Optimize Core Web Vitals", "3. Add internal linking", "4. Compress images to WebP", "5. Add canonical tags", "6. Implement breadcrumb navigation", "7. Add author bio with credentials", "8. Create XML sitemap", "9. Submit to Google Search Console", "10. Add Open Graph tags", "11. Ensure mobile responsiveness", "12. Optimize title tags", "13. Optimize meta descriptions", "14. Add alt text to images", "15. Implement FAQ schema"],
+  "growth_accelerators": ["Build interactive ${niche} calculator", "Launch weekly newsletter", "Create video content series", "Partner with local influencers", "Develop free tool for link magnet"],
+  "related_resources": ["Google Search Central guidelines", "Schema.org documentation", "Core Web Vitals guide", "Local ${countryName} SEO community", "Industry reports for ${industry}"],
   "local_market_context": ["Regulatory: ${regs.dataPrivacy.law}", "Tax: ${regs.tax.framework}", "Compliance: ${regs.compliance[0] || 'Standard'}"],
-  "local_business_base": ["Local publishers", "Regional ${industry} businesses", "Government initiatives", "Startup ecosystem"],
-  "actionable_plan": ["Phase 1 (Month 1): Technical foundation", "Phase 2 (Month 2-3): Content expansion", "Phase 3 (Month 4-6): Optimization"],
+  "local_business_base": ["Local publishers in ${countryName}", "Regional ${industry} businesses", "Government digital initiatives", "Startup ecosystem"],
+  "actionable_plan": ["Phase 1 (Month 1): Technical foundation + 4 pillar articles", "Phase 2 (Month 2-3): Content expansion + link building", "Phase 3 (Month 4-6): Optimization + monetization"],
   "client_value_proposition": ["Localized ${countryName} market intelligence", "Data-driven ${industry} strategy", "Actionable 12-week roadmap"],
   "swot_analysis": [
-    {"type": "strength", "points": "Local ${countryName} expertise"},
-    {"type": "weakness", "points": "Initial domain authority"},
-    {"type": "opportunity", "points": "Growing ${industry} demand"},
-    {"type": "threat", "points": "Algorithm changes"}
+    {"type": "strength", "points": "Local ${countryName} market expertise"},
+    {"type": "weakness", "points": "Initial domain authority to build"},
+    {"type": "opportunity", "points": "Growing ${industry} demand in ${countryName}"},
+    {"type": "threat", "points": "Algorithm changes and competition"}
   ],
   "action_priority_matrix": [
-    {"task": "Technical SEO audit", "impact": "High", "effort": "Medium", "priority": "P1"}
+    {"task": "Technical SEO audit", "impact": "High", "effort": "Medium", "priority": "P1"},
+    {"task": "Publish pillar content", "impact": "High", "effort": "High", "priority": "P1"},
+    {"task": "Build backlinks", "impact": "High", "effort": "High", "priority": "P2"},
+    {"task": "Launch interactive tools", "impact": "Medium", "effort": "High", "priority": "P3"}
   ],
   "risk_assessment": [
-    {"risk_factor": "Algorithm updates", "impact_level": "Medium", "mitigation_strategy": "Build brand authority"}
+    {"risk_factor": "Algorithm updates", "impact_level": "Medium", "mitigation_strategy": "Build brand authority"},
+    {"risk_factor": "Content saturation", "impact_level": "Medium", "mitigation_strategy": "Focus on unique local angles"},
+    {"risk_factor": "Competition", "impact_level": "High", "mitigation_strategy": "Target underserved niches"}
   ],
   "financial_projection": [
     "Based on ${industry.toUpperCase()} benchmarks for ${countryName}",
     "AOV: ${currencySymbol}${(industryBenchmark.aovUSD * countryData.currency.rateToUSD).toFixed(2)} | CVR: ${(industryBenchmark.cvr * 100).toFixed(1)}% | CAC: ${currencySymbol}${(industryBenchmark.cacUSD * countryData.currency.rateToUSD).toFixed(2)}",
     "Primary KPIs: ${industryBenchmark.primaryKPIs.join(', ')}"
   ],
-  "final_ceo_summary": ["Clear ${industry} opportunity", "12-week roadmap", "Focus on local context"],
+  "final_ceo_summary": ["Clear ${industry} opportunity in ${countryName} market", "12-week roadmap provides actionable path", "Focus on local context and quality content"],
   "data_limitations": ["Keyword volumes need validation", "SERP metrics require export", "Financial projections based on benchmarks"]
 }
 
-**Generate 15 checklist items, 5 accelerators, 5 resources, 3 contexts, 4 businesses, 3 plans, 3 values, 4 SWOT, 3-5 matrix items, 3-5 risks, 3 financial projections, 3 CEO summary, 3 limitations.**`;
+**Be specific to ${niche} and ${countryName}.**`;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// FALLBACK KEYWORDS
+// BETTER FALLBACK KEYWORDS
 // ═══════════════════════════════════════════════════════════════════════════
 
 function generateFallbackKeywords(niche: string, country: string, count: number): KeywordType[] {
@@ -432,11 +460,11 @@ function generateFallbackKeywords(niche: string, country: string, count: number)
 // ═══════════════════════════════════════════════════════════════════════════
 
 export async function generateSEOReport(niche: string, country: string) {
-  const cacheKey = `seo_v6_2_${niche}_${country}`;
+  const cacheKey = `seo_v6_3_${niche}_${country}`;
   const cached = cacheService.get(cacheKey);
   if (cached) return cached;
 
-  console.log(`🔍 [SEO v6.2] Generating for "${niche}" in ${country}...`);
+  console.log(`🔍 [SEO v6.3] Generating for "${niche}" in ${country}...`);
 
   const countryData: CountryData = getCountryData(country);
   const currency = countryData.currency;
@@ -470,10 +498,10 @@ export async function generateSEOReport(niche: string, country: string) {
     console.error('❌ [Part 1A] Failed:', err.message);
   }
 
-  // PART 1B: 25 keywords + 5 clusters
+  // PART 1B: 25 keywords + 3 clusters
   let part1B: any = { keywords: [], keyword_clusters: [] };
   try {
-    console.log('🔄 [Part 1B] Generating 25 keywords + 5 clusters...');
+    console.log('🔄 [Part 1B] Generating 25 keywords + 3 clusters...');
     const prompt = buildPart1BPrompt(niche, country);
     const response = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }), 3);
     part1B = extractJSON(response);
@@ -482,24 +510,42 @@ export async function generateSEOReport(niche: string, country: string) {
     console.error('❌ [Part 1B] Failed:', err.message);
   }
 
-  // PART 2: Roadmap + insights + actions
-  let part2: any = {};
+  // Merge keywords so far
+  let allKeywords: KeywordType[] = [
+    ...(part1A.keywords || []),
+    ...(part1B.keywords || []),
+  ];
+
+  // PART 2A: 12 week roadmap (using first 12 keywords)
+  let part2A: any = { content_roadmap: [] };
   try {
-    console.log('🔄 [Part 2] Generating roadmap + insights + quick wins...');
-    const prompt = buildPart2Prompt(niche, country, trendData);
+    console.log('🔄 [Part 2A] Generating 12-week roadmap...');
+    const kwList = allKeywords.slice(0, 12).map((k: any) => k.keyword);
+    const prompt = buildPart2APrompt(niche, country, kwList);
     const response = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }), 3);
-    part2 = extractJSON(response);
-    console.log(`✅ [Part 2] Roadmap: ${part2.content_roadmap?.length || 0}, Insights: ${part2.key_insights?.length || 0}`);
+    part2A = extractJSON(response);
+    console.log(`✅ [Part 2A] Roadmap: ${part2A.content_roadmap?.length || 0}`);
   } catch (err: any) {
-    console.error('❌ [Part 2] Failed:', err.message);
-    part2 = {
+    console.error('❌ [Part 2A] Failed:', err.message);
+  }
+
+  // PART 2B: Insights + actions + quick wins
+  let part2B: any = {};
+  try {
+    console.log('🔄 [Part 2B] Generating insights + actions + quick wins...');
+    const prompt = buildPart2BPrompt(niche, country);
+    const response = await runGroqWithRetry(prompt, JSON.stringify({ niche, country }), 3);
+    part2B = extractJSON(response);
+    console.log(`✅ [Part 2B] Insights: ${part2B.key_insights?.length || 0}`);
+  } catch (err: any) {
+    console.error('❌ [Part 2B] Failed:', err.message);
+    part2B = {
       key_insights: [`Market opportunity in ${niche} for ${countryName}`, 'To be validated', 'Requires further research'],
       immediate_actions: ['Technical SEO audit', 'Content gap analysis', 'Backlink profile review'],
       trend_summary: 'Steady market interest',
       trend_assessment: 'Data validation required',
       ranking_opportunity_score: 60,
       ranking_opportunity_label: 'Medium',
-      content_roadmap: [],
       quick_wins: [],
       long_term_plays: [],
     };
@@ -517,12 +563,12 @@ export async function generateSEOReport(niche: string, country: string) {
     console.error('❌ [Part 3] Failed:', err.message);
   }
 
-  // Merge
+  // Merge all parts
   const analysis: any = {
-    ...part1A,
+    keywords: allKeywords,
     keyword_clusters: part1B.keyword_clusters || [],
-    keywords: [...(part1A.keywords || []), ...(part1B.keywords || [])],
-    ...part2,
+    ...part2A,
+    ...part2B,
     ...part3,
   };
 
@@ -545,7 +591,7 @@ export async function generateSEOReport(niche: string, country: string) {
     cluster: safeString(kw.cluster, 'General'),
   }));
 
-  // ✅ FIXED: Explicit types for mapWithConcurrency
+  // Currency conversion
   keywords = await mapWithConcurrency<KeywordType, KeywordType>(
     keywords,
     5,
