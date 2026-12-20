@@ -1,4 +1,4 @@
-// src/services/serpapi.extra.ts - v1.0
+// src/services/serpapi.ts - v1.0
 // Extra SerpAPI endpoints used by the SEO report:
 //   * google_autocomplete   -> real search suggestions (with Google's relevance score)
 //   * google_trends         -> RELATIVE interest of up to 5 queries compared in one call
